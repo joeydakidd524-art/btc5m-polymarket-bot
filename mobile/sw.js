@@ -1,6 +1,6 @@
 // App-shell cache only. API calls (/api/*) always go to the network so
 // prices and P&L are never stale. Bump VERSION when the shell changes.
-const VERSION = "btc5m-v24";
+const VERSION = "btc5m-v25";
 const SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (e) => {

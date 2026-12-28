@@ -770,14 +770,16 @@ async function post(path){
 $("botPill").onclick = async () => {
   const pill = $("botPill");
   try {
-    const st = await fetch(API_BASE + "/api/bot/status").then(r=>r.json());
-    const running = !!st.running;
     pill.disabled = true;
+    const st = await fetch(API_BASE + "/api/status", {cache:"no-store"}).then(r=>r.json());
+    const running = !!(st.bot && st.bot.running);
     if (!running){
       try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission(); } catch(e){}
-      await post("/api/bot/start");
+      const res = await post("/api/bot/start");
+      if (res && res.error) throw new Error(res.error);
     } else {
-      await post("/api/bot/stop");
+      const res = await post("/api/bot/stop");
+      if (res && res.error) throw new Error(res.error);
     }
     await refresh(true);
   } catch(e){
