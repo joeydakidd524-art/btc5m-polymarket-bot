@@ -175,7 +175,7 @@ class TestVerdict(unittest.TestCase):
     def test_no_trade_no_edge(self):
         v = b.window_verdict([], self._debug(), None, "m4", 1_700_000_000)
         self.assertEqual(v["action"], "NO_TRADE")
-        self.assertIn("8c edge", v["reason"])
+        self.assertIn("edge-after-fees", v["reason"])
 
 
 class TestLearning(unittest.TestCase):

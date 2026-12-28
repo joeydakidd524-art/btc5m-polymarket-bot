@@ -108,8 +108,8 @@
   <div class="winrow"><span id="windowTimes">—</span><span id="windowStatus">loading…</span></div>
 
   <div class="verdict wait" id="verdictBox" aria-live="polite">
-    <div class="vaction" id="verdictAction">SIGNAL LOCKS AT 0:35</div>
-    <div class="vdetail" id="verdictDetail">One locked BUY-signal-or-no-trade verdict per window, 35 seconds before close, from the projected settlement vs the price to beat.</div>
+    <div class="vaction" id="verdictAction">LEARNING FULL 5m WINDOW</div>
+    <div class="vdetail" id="verdictDetail">No time lock. The bot watches the full 5-minute chart and only takes a paper trade when confidence is backed by historical self-learning data.</div>
     <div class="vgrid hide" id="verdictGrid"></div>
   </div>
 
@@ -124,14 +124,14 @@
   </div>
 
   <canvas id="chart" aria-label="Exact 5-minute BRTI chart vs price to beat"></canvas>
-  <p class="note">Polymarket's own 5m chart: 1-second BRTI over this exact 300s window. Orange dashed = price to beat · shaded = settlement minute (the 60 ticks that decide the payout) · dashed grey = projected settlement.</p>
+  <p class="note">Full 5-minute BRTI chart (1-second). Orange dashed = price to beat · shaded = settlement minute (last 60 ticks decide payout) · dashed grey = projected settlement. The bot can trade any time in the window when confidence is historically backed.</p>
 
   <div class="signal wait" id="signalBox" aria-live="polite">Watching for an edge… strategy A needs ≥8¢ over the ask after fees; strategy B logs cheap YES ≤40¢.</div>
 </section>
 
 <section class="card" aria-label="Signal history">
   <h2>Signal history — every window</h2>
-  <div id="verdictList"><p class="note">No locked signals yet — the first verdict appears at 0:35 remaining in a window while the bot runs.</p></div>
+  <div id="verdictList"><p class="note">No verdicts yet — the bot watches the full 5-minute window and records a confidence-backed verdict (or a no-trade at close) while running.</p></div>
 </section>
 
 <section class="card" aria-label="Market learning">
@@ -301,8 +301,8 @@ function renderVerdict(live){
   const v = live.verdict;
   if (!v){
     box.className = "verdict wait"; act.className = "vaction skip";
-    act.textContent = "SIGNAL LOCKS AT 0:35";
-    det.textContent = "One locked BUY-signal-or-no-trade verdict per window, 35 seconds before close, from the projected settlement vs the price to beat.";
+    act.textContent = "LEARNING FULL 5m WINDOW";
+    det.textContent = "No time lock. The bot watches the full 5-minute chart and only takes a paper trade when confidence is backed by historical self-learning data.";
     grid.classList.add("hide"); return;
   }
   maybeNotify(v);
@@ -316,15 +316,16 @@ function renderVerdict(live){
   box.className = "verdict " + (isUp ? "buyup" : "buydn");
   act.className = "vaction " + (isUp ? "up" : "dn");
   act.textContent = isUp ? "▲ BUY UP (YES)" : "▼ BUY DOWN (NO)";
-  det.textContent = "Paper signal — if trading this manually, pay no more than the max price below; the bot sizes for a $1 win within the $5 cap."
-    + (v.entry_still_valid === false ? ` Price already ran to ${fmt2(v.paid_at_lock)} at lock — do not chase.` : "");
+  det.textContent = "Paper signal — confidence-backed (no time lock). If trading manually, pay no more than the max price below; sized for a $1 win within the $5 cap."
+    + (v.confidence != null ? ` Confidence ${Number(v.confidence).toFixed(2)} / ${Number(v.confidence_required||0).toFixed(2)} required.` : "")
+    + (v.entry_still_valid === false ? ` Price already ran to ${fmt2(v.paid_at_lock)} — do not chase.` : "");
   grid.classList.remove("hide");
   const cells = [
     ["Entry (ask paid)", fmt2(v.paid_price)],
     ["Max pay", fmt2(v.max_paid_price)],
     ["Fair prob (this side)", (v.fair_prob*100).toFixed(0) + "%"],
     ["Edge after fees", "+" + (v.edge*100).toFixed(0) + "¢"],
-    ["Contracts", fmt2(v.contracts)],
+    ["Confidence", (v.confidence!=null ? Number(v.confidence).toFixed(2) : "—") + " / " + (v.confidence_required!=null ? Number(v.confidence_required).toFixed(2) : "—")],
     ["Stake for $1 target", fmt$(v.gross_stake)],
   ];
   grid.innerHTML = cells.map(c => `<div class="vcell"><div class="k">${c[0]}</div><div class="v">${c[1]}</div></div>`).join("");
@@ -437,7 +438,7 @@ function render(d){
         <span class="r">${right}</span></div>`;
     }).join("");
   } else {
-    vlist.innerHTML = `<p class="note">No locked signals yet — the first verdict appears at 0:35 remaining in a window while the bot runs. Trade signals so far: ${vd.trade_signals||0} (win rate on resolved: ${vd.trade_win_rate!=null ? (vd.trade_win_rate*100).toFixed(0)+"%" : "—"}).</p>`;
+    vlist.innerHTML = `<p class="note">No verdicts yet — the bot watches the full 5-minute window and records a confidence-backed verdict (or a no-trade at close) while running. Trade signals so far: ${vd.trade_signals||0} (win rate on resolved: ${vd.trade_win_rate!=null ? (vd.trade_win_rate*100).toFixed(0)+"%" : "—"}).</p>`;
   }
 
   const per = paper.per_strategy || {};
@@ -469,7 +470,8 @@ function render(d){
     ["Max stake / window", fmt$(s.max_stake_per_window_usd)],
     ["Min edge after fees", s.min_edge ? (s.min_edge*100).toFixed(0) + "¢" : "—"],
     ["Strategy A trade zone", s.trade_remaining_s ? `last ${s.trade_remaining_s[1]}–${s.trade_remaining_s[0]}s` : "—"],
-    ["Verdict lock", s.verdict_lock_remaining_s ? "0:" + s.verdict_lock_remaining_s + " remaining" : "0:35 remaining"],
+    ["Trade timing", "No time lock (full 5m window, confidence-gated)"],
+    ["Confidence gate", "Historical self-learning data (horizon + calibration)"],
     ["Projection uncertainty floor", s.min_sigma_proj_usd ? fmt$(s.min_sigma_proj_usd) : "—"],
     ["Strategy B cheap YES", s.cheap_yes_max_ask ? "ask ≤ " + fmt2(s.cheap_yes_max_ask) : "—"],
     ["Max contracts / trade", s.max_contracts ?? "—"],

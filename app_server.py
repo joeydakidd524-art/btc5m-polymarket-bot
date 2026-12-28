@@ -291,6 +291,8 @@ def status_snapshot(force=False):
                     "min_sigma_proj_usd": bot.MIN_SIGMA_PROJ,
                     "verdict_lock_remaining_s": bot.VERDICT_LOCK_REMAINING_S,
                     "sigma_multiplier": learned_now.get("sigma_multiplier", 1.0),
+                    "confidence_mode": "full_window_historical",
+                    "no_time_lock": True,
                 }}
         try:
             data["live"] = live_snapshot()

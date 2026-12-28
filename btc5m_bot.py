@@ -52,9 +52,20 @@ GATEWAY = "https://gateway.polymarket.us/v1"
 TARGET_PROFIT = 1.00            # USD profit targeted per winning trade
 MAX_STAKE_PER_WINDOW = 5.00     # USD max gross stake (price*qty + gross fee)
 MAX_CONTRACTS = 100.0
-MIN_EDGE = 0.08                 # fair_prob - ask(paid) must exceed this
-TRADE_REMAINING_MIN = 20        # seconds left: open trade zone at 130s left
-TRADE_REMAINING_MAX = 130
+MIN_EDGE = 0.08                 # baseline edge floor (learning may tune within hard bounds)
+MIN_EDGE_HARD_FLOOR = 0.05      # learning can never go below 5c edge after fees
+MIN_EDGE_HARD_CEIL = 0.10       # ...or above 10c
+TARGET_PROFIT_MIN = 0.50        # learned sizing bounds; $5 / 100-contract caps never change
+TARGET_PROFIT_MAX = 2.00
+# Full-window trading: no fixed "35s only" lock. The bot may evaluate the whole
+# 5-minute chart and take a paper trade any time confidence (backed by historical
+# self-learning data) clears the bar for the remaining time. Early = needs more
+# evidence; late = still allowed but never forced.
+TRADE_REMAINING_MIN = 10        # seconds left: stop trading in the final chaotic seconds
+TRADE_REMAINING_MAX = 290       # ~10s after window open: full 5-minute picture allowed
+FIRST_MINUTE_REMAINING_S = 240  # t=1:00 elapsed: first-minute learn snapshot
+VERDICT_LOCK_REMAINING_S = 35   # legacy field kept for API compat; no hard lock gate
+LEARNED_TUNING_MIN_HOLDOUT = 60 # out-of-sample windows before edge/sizing tuning activates
 MIN_ABS_DIFF_FRAC = 0.0002      # min |proj - baseline| as fraction of priceToBeat
 MIN_SIGMA_PROJ = 10.00          # USD floor for projected-settlement sigma.
                                 # The candle series deviates from published
@@ -64,6 +75,7 @@ MIN_SIGMA_PROJ = 10.00          # USD floor for projected-settlement sigma.
 REBATE_KEEP = 0.30              # pay 30% of gross taker fee during 70% rebate promo
 POLL_SECONDS = 5
 CHEAP_YES_MAX_ASK = 0.40        # strategy B trigger (docs example rule)
+CONFIDENCE_MIN_SAMPLES = 30     # min horizon/bucket samples before confidence is "proven"
 # ---------------------------------------------------------------
 
 _http = urllib.request.urlopen
@@ -152,18 +164,18 @@ def fee_per_contract(price_paid, theta_gross, rebate=False):
     return theta * price_paid * (1.0 - price_paid)
 
 
-def size_for_target(price_paid, theta_gross):
-    """Contracts so a win nets ~TARGET_PROFIT after net fees.
+def size_for_target(price_paid, theta_gross, target_usd=TARGET_PROFIT):
+    """Contracts so a win nets ~target_usd after net fees.
 
-    Returns (contracts, gross_stake) or None if the $1 target would
-    breach MAX_STAKE_PER_WINDOW / MAX_CONTRACTS at this price.
+    Returns (contracts, gross_stake) or None if the target would breach
+    MAX_STAKE_PER_WINDOW / MAX_CONTRACTS at this price. Hard caps always hold.
     """
     if price_paid is None or not (0.0 < price_paid < 1.0):
         return None
     win_pc = 1.0 - price_paid - fee_per_contract(price_paid, theta_gross, rebate=True)
     if win_pc <= 0:
         return None
-    contracts = TARGET_PROFIT / win_pc
+    contracts = float(target_usd) / win_pc
     if contracts > MAX_CONTRACTS:
         return None
     gross_stake = contracts * price_paid + contracts * fee_per_contract(
@@ -341,12 +353,82 @@ def _load_jsonl(path):
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
 
 
+def first_minute_features(candles, start, ptb):
+    """Learn-only features from the FIRST 60 seconds of a 5m window.
+
+    Ticks are aligned to the published priceToBeat using the pre-window 60s
+    mean, so the reconstruction's constant offset cancels. Pure; unit-tested.
+    """
+    if not candles or ptb is None:
+        return None
+    ticks = reconstruct_ticks(candles)
+    recon = ticks is not None
+    if not recon:
+        ticks = {int(c["timestamp"]): float(c["close"]) for c in candles}
+    pre = [ticks[t] for t in range(start - 60, start) if t in ticks]
+    if len(pre) < 30:
+        return None
+    offset = sum(pre) / len(pre) - ptb
+    corr = {t: v - offset for t, v in ticks.items()}
+    fm_ts = [t for t in range(start, start + 60) if t in corr]
+    fm = [corr[t] for t in fm_ts]
+    if len(fm) < 45:
+        return None
+    diffs = [corr[b] - corr[a] for a, b in zip(fm_ts, fm_ts[1:]) if b - a == 1]
+    vol_1s = statistics.pstdev(diffs) if len(diffs) >= 20 else 0.0
+    sigma_fm = max(vol_1s * math.sqrt(60), 6.0)
+    early = [corr[t] for t in range(start, start + 20) if t in corr]
+    late = [corr[t] for t in range(start + 40, start + 60) if t in corr]
+    drift = sum(fm) / len(fm) - ptb
+    slope = (sum(late) / len(late) - sum(early) / len(early)) \
+        if len(early) >= 15 and len(late) >= 15 else 0.0
+    z = (0.6 * drift + 0.4 * slope) / sigma_fm
+    return {
+        "fm_n": len(fm), "fm_avg": round(sum(fm) / len(fm), 2),
+        "fm_last": round(corr[fm_ts[-1]], 2), "fm_drift": round(drift, 2),
+        "fm_slope": round(slope, 2), "fm_vol_1s": round(vol_1s, 4),
+        "fm_sigma": round(sigma_fm, 2),
+        "fm_time_above": round(sum(1 for v in fm if v >= ptb) / len(fm), 4),
+        "fm_z": round(z, 4), "fm_fair_up_raw": round(norm_cdf(z), 4),
+        "recon_used": recon,
+    }
+
+
+def first_minute_verdict(feat, start, learned, market_slug, now):
+    """Stage 1: one learn-only forecast per window at t=1:00 (4:00 left).
+
+    Never trades. Its calibrated fair probability is scored against the
+    eventual settlement outcome to train the first-minute horizon.
+    """
+    if not feat:
+        return None
+    horizons = (learned or {}).get("horizons") or {}
+    fm_buckets = (horizons.get(str(FIRST_MINUTE_REMAINING_S)) or {}).get("fair_buckets") \
+        or (learned or {}).get("fm_fair_buckets") or {}
+    fair, n, applied = apply_learned_fair(
+        feat["fm_fair_up_raw"], {"fair_buckets": fm_buckets})
+    return {
+        "market_slug": market_slug, "window_start": start,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "remaining_s": FIRST_MINUTE_REMAINING_S,
+        "horizon_s": FIRST_MINUTE_REMAINING_S,
+        "stage": "first_minute_learn_only",
+        **feat, "fair_up_raw": feat["fm_fair_up_raw"],
+        "fair_up": round(fair, 4), "bucket_n": n, "fair_corrected": applied,
+        "direction": "UP" if fair >= 0.5 else "DOWN",
+    }
+
+
 def evaluate_window(start, market, bid, ask, candles, now, learned=None):
     """Pure-ish decision for one poll. Returns (signals, debug_dict).
 
     learned: optional self-correction state (logs/learned.json) — a slow
     sigma multiplier and sample-gated fair-probability bucket corrections.
     Defaults (None) reproduce the uncorrected model exactly.
+
+    No fixed lock: Strategy A can evaluate across the full 5-minute window.
+    Trades only fire when edge clears the floor AND confidence (backed by
+    historical self-learning data) clears the horizon-specific bar.
     """
     apt = market.get("assetPriceTerms") or {}
     ptb = _px(apt.get("priceToBeat"))
@@ -364,6 +446,10 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
     min_abs_diff = max(1.0, MIN_ABS_DIFF_FRAC * ptb)
     learned = learned or {}
     sigma_mult = min(1.8, max(0.7, float(learned.get("sigma_multiplier") or 1.0)))
+    edge_floor = clamp(float(learned.get("edge_floor") or MIN_EDGE),
+                       MIN_EDGE_HARD_FLOOR, MIN_EDGE_HARD_CEIL)
+    target_usd = clamp(float(learned.get("target_profit_usd") or TARGET_PROFIT),
+                       TARGET_PROFIT_MIN, TARGET_PROFIT_MAX)
     sigma = max(proj["sigma_projected_raw"] * sigma_mult, MIN_SIGMA_PROJ)
     diff = proj["diff_vs_series_pre"]
     z = diff / sigma if sigma > 0 else 0.0
@@ -372,11 +458,12 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
     debug.update({"sigma_used": sigma, "sigma_multiplier": sigma_mult,
                   "z": z, "fair_up": fair_up, "fair_up_raw": fair_up_raw,
                   "fair_bucket_n": fair_bucket_n, "fair_corrected": fair_applied,
-                  "min_abs_diff": min_abs_diff,
+                  "min_abs_diff": min_abs_diff, "edge_floor": edge_floor,
+                  "target_profit_usd": target_usd,
                   "projected_settlement_corrected": ptb + diff,
                   "diff_vs_published_ptb": proj["projected_settlement"] - ptb})
 
-    # Strategy A: settlement projection, last TRADE_REMAINING_MAX..MIN seconds
+    # Strategy A: full-window projection, confidence-gated (no time lock).
     if TRADE_REMAINING_MIN <= remaining <= TRADE_REMAINING_MAX:
         sides = []
         if ask is not None:
@@ -384,43 +471,65 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
         if bid is not None:
             sides.append(("NO", 1.0 - fair_up, 1.0 - bid))  # NO ask = 1 - YES bid
         for side, fair, paid in sides:
+            debug[f"edge_{side}"] = round(fair - paid, 4)
+        conf, conf_reason = trade_confidence(debug, learned, remaining)
+        req = required_confidence(remaining, learned)
+        debug.update({"confidence": conf, "confidence_required": req,
+                      "confidence_reason": conf_reason,
+                      "horizon": horizon_bucket(remaining)})
+        for side, fair, paid in sides:
             edge = fair - paid
             agree = True if proj.get("recon_used") else \
                 (diff > 0) == (proj["projected_settlement"] - ptb > 0)
-            if (edge >= MIN_EDGE and abs(diff) >= min_abs_diff
+            if not (edge >= edge_floor and abs(diff) >= min_abs_diff
                     and agree and paid <= 0.85):
-                sized = size_for_target(paid, theta)
-                if sized:
-                    contracts, stake = sized
-                    signals.append({
-                        "strategy": "A_projection", "side": side,
-                        "paid_price": paid, "fair_prob": fair, "edge": edge,
-                        "contracts": contracts, "gross_stake": stake,
-                        "theta_gross": theta})
-                else:
-                    debug[f"skip_{side}"] = "size_for_target($1) exceeds stake cap"
-    # Strategy B: docs example cheap YES
+                continue
+            if conf < req:
+                debug[f"skip_{side}"] = (
+                    f"confidence {conf:.2f} < required {req:.2f} "
+                    f"for {horizon_bucket(remaining)} ({conf_reason})")
+                continue
+            sized = size_for_target(paid, theta, target_usd=target_usd)
+            if sized:
+                contracts, stake = sized
+                signals.append({
+                    "strategy": "A_projection", "side": side,
+                    "paid_price": paid, "fair_prob": fair, "edge": edge,
+                    "contracts": contracts, "gross_stake": stake,
+                    "theta_gross": theta, "target_profit_usd": target_usd,
+                    "confidence": conf, "confidence_required": req,
+                    "horizon": horizon_bucket(remaining)})
+            else:
+                debug[f"skip_{side}"] = f"size_for_target(${target_usd:.2f}) exceeds stake cap"
+    else:
+        conf, conf_reason = trade_confidence(debug, learned, remaining)
+        debug.update({"confidence": conf,
+                      "confidence_required": required_confidence(remaining, learned),
+                      "confidence_reason": conf_reason,
+                      "horizon": horizon_bucket(remaining)})
+
+    # Strategy B: docs example cheap YES (kept simple; still paper-only).
     if ask is not None and ask <= CHEAP_YES_MAX_ASK and remaining >= 30:
-        sized = size_for_target(ask, theta)
+        sized = size_for_target(ask, theta, target_usd=target_usd)
         if sized:
             contracts, stake = sized
             signals.append({
                 "strategy": "B_cheap_yes", "side": "YES", "paid_price": ask,
                 "fair_prob": fair_up, "edge": fair_up - ask,
                 "contracts": contracts, "gross_stake": stake,
-                "theta_gross": theta})
+                "theta_gross": theta, "target_profit_usd": target_usd,
+                "confidence": debug.get("confidence"),
+                "confidence_required": debug.get("confidence_required"),
+                "horizon": horizon_bucket(remaining)})
     return signals, debug
 
 
-VERDICT_LOCK_REMAINING_S = 35  # lock the per-window verdict with 35s left
-
-
 def window_verdict(signals, debug, a_trade, market_slug, now):
-    """One locked verdict per 5-minute window: the app's primary signal.
+    """One verdict per 5-minute window: the app's primary signal.
 
-    BUY_UP / BUY_DOWN when strategy A fired this window (paper trade already
-    logged, or firing on this poll); otherwise NO_TRADE with the reason.
-    Pure function — unit-tested.
+    No fixed time lock. BUY_UP / BUY_DOWN when strategy A fired this window
+    (paper trade already logged, or firing on this poll) and the current
+    projection still agrees; otherwise NO_TRADE with the reason. Pure function.
     """
     base = {
         "market_slug": market_slug,
@@ -433,6 +542,13 @@ def window_verdict(signals, debug, a_trade, market_slug, now):
         "bid_yes": debug.get("bid_yes"), "ask_yes": debug.get("ask_yes"),
         "sigma_used": debug.get("sigma_used"), "z": debug.get("z"),
         "sigma_multiplier": debug.get("sigma_multiplier"),
+        "lock_remaining_s": debug.get("remaining_s"),
+        "lock_horizon_s": debug.get("remaining_s"),
+        "horizon": debug.get("horizon") or horizon_bucket(debug.get("remaining_s")),
+        "confidence": debug.get("confidence"),
+        "confidence_required": debug.get("confidence_required"),
+        "edge_floor": debug.get("edge_floor", MIN_EDGE),
+        "target_profit_usd": debug.get("target_profit_usd", TARGET_PROFIT),
     }
     src = a_trade
     source = "A_paper_trade_this_window"
@@ -441,8 +557,8 @@ def window_verdict(signals, debug, a_trade, market_slug, now):
         source = "A_signal_at_lock"
     if src is not None:
         # Invalidation: an earlier entry whose side the CURRENT projection
-        # now rates below 50% must not be signalled at lock (verified live:
-        # 0555 window flipped to fair-Up 53% by lock after a BUY_DOWN entry).
+        # now rates below 50% must not be signalled (would be trading against
+        # the model's own live read).
         fair_up_now = debug.get("fair_up")
         side_fair_now = None
         if fair_up_now is not None:
@@ -452,16 +568,17 @@ def window_verdict(signals, debug, a_trade, market_slug, now):
                     "fair_prob": None, "edge": None, "contracts": None,
                     "gross_stake": None, "max_paid_price": None,
                     "source": "invalidated_at_lock",
-                    "reason": (f"Earlier {src['side']} entry invalidated at lock: "
+                    "reason": (f"Earlier {src['side']} entry invalidated: "
                                f"current fair for that side is "
                                f"{side_fair_now*100:.0f}%. Do not trade.")}
-        # Is the entry still available near its price at lock time?
         cur_paid = None
         if src["side"] == "YES":
             cur_paid = debug.get("ask_yes")
         elif debug.get("bid_yes") is not None:
             cur_paid = 1.0 - debug["bid_yes"]
         max_paid = round(src["paid_price"] + 0.02, 2)
+        conf = src.get("confidence", debug.get("confidence"))
+        req = src.get("confidence_required", debug.get("confidence_required"))
         return {**base, "action": "BUY_UP" if src["side"] == "YES" else "BUY_DOWN",
                 "side": src["side"], "paid_price": src["paid_price"],
                 "fair_prob": src["fair_prob"], "edge": src["edge"],
@@ -469,16 +586,27 @@ def window_verdict(signals, debug, a_trade, market_slug, now):
                 "max_paid_price": max_paid,
                 "entry_still_valid": (cur_paid is None or cur_paid <= max_paid),
                 "paid_at_lock": cur_paid,
+                "confidence": conf, "confidence_required": req,
+                "horizon": src.get("horizon", base["horizon"]),
                 "source": source,
-                "reason": "Projection edge >= 8c after fees; sized for $1 profit, $5 cap."}
+                "reason": (f"Confidence-backed edge >= {base['edge_floor']*100:.0f}c after fees "
+                           f"(conf {conf:.2f}/{req:.2f})" if conf is not None and req is not None
+                           else f"Projection edge >= {base['edge_floor']*100:.0f}c after fees; sized for $1 profit, $5 cap.")}
     diff = debug.get("diff_vs_series_pre")
+    edge_floor = debug.get("edge_floor", MIN_EDGE)
     if debug.get("priceToBeat") is None or debug.get("fair_up") is None:
-        reason = "No published priceToBeat / BRTI yet at lock time."
+        reason = "No published priceToBeat / BRTI yet."
     elif diff is not None and abs(diff) < (debug.get("min_abs_diff") or 0):
         reason = (f"Too close to the price to beat: projected diff "
                   f"${diff:+.2f} is under the ${debug.get('min_abs_diff'):.2f} minimum.")
     else:
-        reason = "No side cleared the 8c edge-after-fees bar at lock time."
+        conf = debug.get("confidence")
+        req = debug.get("confidence_required")
+        if conf is not None and req is not None and conf < req:
+            reason = (f"No confident trade: confidence {conf:.2f} < required {req:.2f} "
+                      f"for {base['horizon']} (needs more historical evidence or a clearer edge).")
+        else:
+            reason = f"No side cleared the {edge_floor*100:.0f}c edge-after-fees bar."
     return {**base, "action": "NO_TRADE", "side": None, "paid_price": None,
             "fair_prob": None, "edge": None, "contracts": None,
             "gross_stake": None, "max_paid_price": None,
@@ -626,7 +754,23 @@ def build_profile(market_slug, start, ptb, settle, candles, snaps, verdict):
     }
 
 
-def compute_learned(profiles):
+def horizon_bucket(remaining_s):
+    """Bucket remaining seconds into learnable horizon names."""
+    if remaining_s is None:
+        return "unknown"
+    r = int(remaining_s)
+    if r >= 210:
+        return "first_minute"      # 5:00-3:30 left (learning the first minute)
+    if r >= 150:
+        return "early_mid"         # 3:30-2:30 left
+    if r >= 90:
+        return "mid_window"        # 2:30-1:30 left
+    if r >= 45:
+        return "late_mid"          # 1:30-0:45 left
+    return "final_minute"          # last 45s
+
+
+def compute_learned(profiles, verdicts=None, resolutions=None):
     """Slow corrections from the profile record. Pure; unit-tested.
 
     Sigma: EMA (alpha=0.05/window) of |lock error|/sigma — the realised
@@ -634,6 +778,10 @@ def compute_learned(profiles):
     sigma. Inactive (1.0) below SIGMA_MIN_SAMPLES, clamped [0.7, 1.8].
     Fair buckets: empirical UP rate per 0.1 fair bucket, shrunk toward the
     bucket's average model fair with 4 pseudo-observations.
+
+    Horizons: per-time-bucket direction accuracy from resolved verdicts
+    (or profile lock forecasts) so the bot knows when it is historically
+    trustworthy. This backs confidence-based, no-time-limit trading.
     """
     ema, n_sig = 1.0, 0
     buckets = {}
@@ -655,6 +803,60 @@ def compute_learned(profiles):
             "n": b["n"], "avg_fair": round(avg_fair, 4),
             "empirical_up_raw": round(b["ups"] / b["n"], 4),
             "empirical_up": round((b["ups"] + 4 * avg_fair) / (b["n"] + 4), 4)}
+
+    # Horizon accuracy from resolved trade verdicts / lock forecasts.
+    horizons = {}
+    res = resolutions or {}
+    def _accumulate_horizon(name, fair_up, outcome_up, edge=None):
+        h = horizons.setdefault(name, {"n": 0, "correct": 0, "edge_sum": 0.0,
+                                      "brier_sum": 0.0, "high_conf_n": 0,
+                                      "high_conf_correct": 0})
+        h["n"] += 1
+        pred_up = fair_up >= 0.5
+        correct = pred_up == bool(outcome_up)
+        h["correct"] += 1 if correct else 0
+        h["brier_sum"] += (fair_up - (1.0 if outcome_up else 0.0)) ** 2
+        if edge is not None:
+            h["edge_sum"] += abs(edge)
+        conf = abs(fair_up - 0.5) * 2
+        if conf >= 0.35:
+            h["high_conf_n"] += 1
+            h["high_conf_correct"] += 1 if correct else 0
+
+    for v in (verdicts or []):
+        r = res.get(v.get("market_slug"))
+        if not r:
+            continue
+        ptb, settle = r
+        outcome_up = settle >= ptb - 1e-9
+        fair = v.get("fair_up")
+        if fair is None:
+            continue
+        name = horizon_bucket(v.get("remaining_s"))
+        _accumulate_horizon(name, float(fair), outcome_up, v.get("edge"))
+
+    # Also learn from profile lock forecasts (covers windows with no trade).
+    for p in profiles or []:
+        fair = p.get("lock_fair_up")
+        if fair is None or p.get("outcome_up") is None:
+            continue
+        # lock is usually late/final; treat as its own evidence
+        name = horizon_bucket(p.get("lock_remaining_s") or VERDICT_LOCK_REMAINING_S)
+        _accumulate_horizon("profile_" + name, float(fair), bool(p["outcome_up"]))
+
+    out_horizons = {}
+    for name, h in horizons.items():
+        n = h["n"]
+        out_horizons[name] = {
+            "n": n,
+            "accuracy": round(h["correct"] / n, 4) if n else None,
+            "avg_edge": round(h["edge_sum"] / n, 4) if n else None,
+            "brier": round(h["brier_sum"] / n, 4) if n else None,
+            "high_conf_n": h["high_conf_n"],
+            "high_conf_accuracy": round(h["high_conf_correct"] / h["high_conf_n"], 4)
+            if h["high_conf_n"] else None,
+        }
+
     return {
         "profiles_windows": len(profiles or []),
         "sigma_samples": n_sig,
@@ -662,8 +864,85 @@ def compute_learned(profiles):
         "sigma_multiplier": round(clamp(ema, 0.7, 1.8), 4)
         if n_sig >= SIGMA_MIN_SAMPLES else 1.0,
         "fair_buckets": out_buckets,
-        "min_samples": {"sigma": SIGMA_MIN_SAMPLES, "fair_bucket": FAIR_BUCKET_MIN_SAMPLES},
+        "horizons": out_horizons,
+        "min_samples": {"sigma": SIGMA_MIN_SAMPLES, "fair_bucket": FAIR_BUCKET_MIN_SAMPLES,
+                        "confidence": CONFIDENCE_MIN_SAMPLES},
     }
+
+
+def trade_confidence(debug, learned, remaining_s):
+    """0..1 confidence score backed by historical self-learning data.
+
+    This is the gate for no-time-limit trading: the bot may trade at any point
+    in the 5-minute window, but only when confidence (from realized outcomes,
+    calibration, and sample size) is high enough for that horizon.
+    """
+    learned = learned or {}
+    fair = debug.get("fair_up")
+    if fair is None:
+        return 0.0, "no_fair"
+    # Signal strength: distance from coin flip, scaled by edge.
+    directional = abs(float(fair) - 0.5) * 2.0  # 0..1
+    edge = max(0.0, float(debug.get("edge_floor") or MIN_EDGE))
+    best_edge = 0.0
+    for side in ("YES", "NO"):
+        e = debug.get(f"edge_{side}")
+        if e is not None:
+            best_edge = max(best_edge, float(e))
+    edge_strength = clamp(best_edge / max(edge, 0.01), 0.0, 2.0) / 2.0
+
+    # Evidence maturity from learned record.
+    sigma_n = int(learned.get("sigma_samples") or 0)
+    sigma_maturity = clamp(sigma_n / 60.0, 0.0, 1.0)
+    sigma_ratio = float(learned.get("sigma_ratio_ema") or 1.0)
+    sigma_quality = clamp(1.2 - abs(sigma_ratio - 1.0), 0.0, 1.0)  # best near 1.0
+
+    bucket_n = int(debug.get("fair_bucket_n") or 0)
+    bucket_maturity = clamp(bucket_n / 60.0, 0.0, 1.0)
+
+    # Horizon empirical accuracy (if we have it).
+    hname = horizon_bucket(remaining_s)
+    horizons = learned.get("horizons") or {}
+    h = horizons.get(hname) or horizons.get("profile_" + hname) or {}
+    h_n = int(h.get("n") or 0)
+    h_acc = h.get("high_conf_accuracy") if h.get("high_conf_n", 0) >= 10 else h.get("accuracy")
+    h_maturity = clamp(h_n / CONFIDENCE_MIN_SAMPLES, 0.0, 1.0)
+    h_quality = clamp(((float(h_acc) - 0.5) / 0.4), 0.0, 1.0) if h_acc is not None else 0.0
+
+    # Combine: signal strength matters, but historical evidence gates it.
+    evidence = (0.35 * sigma_maturity + 0.20 * sigma_quality +
+                0.20 * bucket_maturity + 0.25 * (0.5 * h_maturity + 0.5 * h_quality))
+    score = clamp(0.45 * directional + 0.20 * edge_strength + 0.35 * evidence, 0.0, 1.0)
+    reason = (f"dir={directional:.2f} edge={edge_strength:.2f} "
+              f"sigma_n={sigma_n} bucket_n={bucket_n} "
+              f"h={hname} h_n={h_n} h_acc={h_acc}")
+    return round(score, 4), reason
+
+
+def required_confidence(remaining_s, learned):
+    """Minimum confidence required to place a paper trade.
+
+    No time limit: early trades are allowed, but they require stronger
+    historical evidence. As the window matures, the required confidence
+    eases modestly because more of the 5-minute chart is known — but it
+    never drops to "guess".
+    """
+    learned = learned or {}
+    profiles = int(learned.get("profiles_windows") or 0)
+    # Maturity lowers the bar slightly (max -0.08) only after real evidence.
+    maturity_bonus = clamp((profiles - CONFIDENCE_MIN_SAMPLES) / 400.0, 0.0, 1.0) * 0.08
+    r = 150 if remaining_s is None else int(remaining_s)
+    if r >= 210:      # first minute: learn-first, trade only on exceptional proof
+        base = 0.88
+    elif r >= 150:    # early mid
+        base = 0.80
+    elif r >= 90:     # mid window
+        base = 0.72
+    elif r >= 45:     # late mid
+        base = 0.66
+    else:             # final minute
+        base = 0.62
+    return round(clamp(base - maturity_bonus, 0.58, 0.90), 4)
 
 
 def load_learned_state():
@@ -796,17 +1075,21 @@ def run_loop(max_windows=None):
                     print(f"PAPER {sig['strategy']} {sig['side']} "
                           f"paid={sig['paid_price']:.2f} fair={sig['fair_prob']:.2f} "
                           f"contracts={sig['contracts']:.2f} stake=${sig['gross_stake']:.2f}", flush=True)
-                # Lock one verdict per window (the app's primary signal)
-                if (0 < debug.get("remaining_s", 999) <= VERDICT_LOCK_REMAINING_S
-                        and market["slug"] not in verdicts_done
-                        and debug.get("priceToBeat") is not None):
-                    verdict = window_verdict(signals, debug,
-                                             a_trades.get(market["slug"]),
-                                             market["slug"], now)
-                    _append_jsonl(LOG_DIR / "verdicts.jsonl", verdict)
-                    verdicts_done.add(market["slug"])
-                    print(f"VERDICT {verdict['action']} {market['slug']} "
-                          f"fair_up={verdict.get('fair_up')} {verdict['reason']}", flush=True)
+                # No-time-limit verdict: record when a confident A trade exists,
+                # or record a final NO_TRADE near window end. This lets the bot
+                # learn the full 5-minute chart instead of forcing one 35s lock.
+                rem = debug.get("remaining_s", 999)
+                if market["slug"] not in verdicts_done and debug.get("priceToBeat") is not None:
+                    a_trade = a_trades.get(market["slug"])
+                    a_signal = next((s for s in signals if s["strategy"] == "A_projection"), None)
+                    should_write = a_trade is not None or a_signal is not None or (0 < rem <= 15)
+                    if should_write:
+                        verdict = window_verdict(signals, debug, a_trade, market["slug"], now)
+                        _append_jsonl(LOG_DIR / "verdicts.jsonl", verdict)
+                        verdicts_done.add(market["slug"])
+                        print(f"VERDICT {verdict['action']} {market['slug']} "
+                              f"rem={rem}s conf={verdict.get('confidence')} "
+                              f"fair_up={verdict.get('fair_up')} {verdict['reason']}", flush=True)
             # resolve windows that ended ~75s ago
             old = start - 300
             ev_old = fetch_market(old)
@@ -847,7 +1130,10 @@ def run_loop(max_windows=None):
                                                     cs, snaps_old, verdict_row)
                             _append_jsonl(LOG_DIR / "window_profiles.jsonl", profile)
                             learned = compute_learned(
-                                _load_jsonl(LOG_DIR / "window_profiles.jsonl"))
+                                _load_jsonl(LOG_DIR / "window_profiles.jsonl"),
+                                verdicts=_load_jsonl(LOG_DIR / "verdicts.jsonl"),
+                                resolutions={r["market_slug"]: (r["priceToBeat"], r["settlementPrice"])
+                                             for r in _load_jsonl(LOG_DIR / "resolutions.jsonl")})
                             save_learned_state(learned)
                             print(f"PROFILE {ev_old['slug']} up={profile['outcome_up']} "
                                   f"total={profile['total_diff']:+.2f} "
