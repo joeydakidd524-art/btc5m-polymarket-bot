@@ -109,7 +109,7 @@
 
   <div class="verdict wait" id="verdictBox" aria-live="polite">
     <div class="vaction" id="verdictAction">LEARNING FULL 5m WINDOW</div>
-    <div class="vdetail" id="verdictDetail">No time lock. The bot watches the full 5-minute chart and only takes a paper trade when confidence is backed by historical self-learning data.</div>
+    <div class="vdetail" id="verdictDetail">Strategy A only. The bot watches the full 5-minute chart and only takes a paper trade when confidence is backed by historical self-learning data. Goal: keep building proof until win rate is consistently strong (90%+ historical proof).</div>
     <div class="vgrid hide" id="verdictGrid"></div>
   </div>
 
@@ -124,7 +124,7 @@
   </div>
 
   <canvas id="chart" aria-label="Exact 5-minute BRTI chart vs price to beat"></canvas>
-  <p class="note">Full 5-minute BRTI chart (1-second). Orange dashed = price to beat · shaded = settlement minute (last 60 ticks decide payout) · dashed grey = projected settlement. The bot can trade any time in the window when confidence is historically backed.</p>
+  <p class="note">Full 5-minute BRTI chart (1-second). Orange dashed = price to beat · shaded = settlement minute (last 60 ticks decide payout) · dashed grey = projected settlement. Strategy A only: the bot can trade any time in the window when confidence is historically backed.</p>
 
   <div class="signal wait" id="signalBox" aria-live="polite">Watching for an edge… A needs ≥8¢ edge after fees; B logs cheap YES ≤40¢; C logs cheap NO ≤40¢; D fades |z|≥2; F skips when vol is out of band.</div>
 </section>
@@ -456,7 +456,7 @@ function render(d){
     } else {
       sb.className = "signal wait";
       sb.textContent = remNow > 130
-        ? "No signal — strategy A trades only in the last 130s, and only with ≥8¢ edge after fees."
+        ? "No signal right now — Strategy A only trades when its confidence and edge are strong enough."
         : "No signal this poll — no side clears the edge + fee bar right now.";
     }
     drawChart(live);
@@ -484,12 +484,13 @@ function render(d){
   }
 
   const per = paper.per_strategy || {};
-  const names = {A_projection:["A · Projection","last 130s, settlement math"], B_cheap_yes:["B · Cheap YES","ask ≤ 40¢ rule"], C_cheap_no:["C · Cheap NO","NO paid ≤ 40¢"], D_fade:["D · Fade","fade when |z| ≥ 2.0"], F_vol_gate:["F · Vol gate","skip when vol out of band"]};
+  const names = {A_projection:["A · Projection","full window, confidence-backed (only strategy)"]};
   $("stratList").innerHTML = Object.keys(names).map(k => {
     const s = per[k];
     if (!s) return `<div class="strat"><div><div class="nm">${names[k][0]}</div><div class="ds">${names[k][1]}</div></div><div class="amt"><b>—</b><span class="s">no trades yet</span></div></div>`;
     const pnl = s.pnl_net, cls = pnl >= 0 ? "up" : "down";
-    return `<div class="strat"><div><div class="nm">${names[k][0]}</div><div class="ds">${s.trades} trades · ${s.wins} wins (${(s.win_rate*100).toFixed(0)}%)</div></div><div class="amt"><b class="${cls}">${pnl>=0?"+":"−"}${fmt$(Math.abs(pnl)).slice(1)}</b><span class="s">net after rebates</span></div></div>`;
+    const wr = (s.wins + s.losses) > 0 ? ((s.wins / (s.wins + s.losses)) * 100).toFixed(0) + "%" : "—";
+    return `<div class="strat"><div><div class="nm">${names[k][0]}</div><div class="ds">${names[k][1]} · ${s.n} trades · ${s.wins}W/${s.losses}L · win rate ${wr}</div></div><div class="amt"><b class="${cls}">${pnl>=0?"+":""}${fmt$(pnl).replace("$","$")}</b><span class="s">pnl</span></div></div>`;
   }).join("");
 
   const cal = d.calibration || {};

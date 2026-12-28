@@ -924,16 +924,6 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
         debug["reason"] = "no priceToBeat or no BRTI candles yet"
         return signals, debug
     debug.update(proj)
-    # Strategy F gate: model-based trading is skipped when the current
-    # vol exceeds VOL_GATE_FACTOR × the median vol of the series.
-    vol_ok = True
-    vol_med = series_vol(candles, n=10**9) if candles else 0.0
-    vol_now = series_vol(candles, n=60) if candles else 0.0
-    if vol_med > 0:
-        vol_ok = vol_now <= VOL_GATE_FACTOR * vol_med
-    debug["vol_gate_ok"] = vol_ok
-    debug["vol_now"] = round(vol_now, 2)
-    debug["vol_med"] = round(vol_med, 2)
     min_abs_diff = max(1.0, MIN_ABS_DIFF_FRAC * ptb)
     learned = learned or {}
     sigma_mult = min(1.8, max(0.7, float(learned.get("sigma_multiplier") or 1.0)))
@@ -1022,60 +1012,6 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                       "confidence_reason": conf_reason,
                       "horizon": horizon_bucket(remaining),
                       "regime": regime})
-
-    # Strategy B: docs example cheap YES (kept simple; still paper-only).
-    if ask is not None and ask <= CHEAP_YES_MAX_ASK and remaining >= 30:
-        sized = size_for_target(ask, theta, target_usd=target_usd)
-        if sized:
-            contracts, stake = sized
-            signals.append({
-                "strategy": "B_cheap_yes", "side": "YES", "paid_price": ask,
-                "fair_prob": fair_up, "edge": fair_up - ask,
-                "contracts": contracts, "gross_stake": stake,
-                "theta_gross": theta, "target_profit_usd": target_usd,
-                "confidence": debug.get("confidence"),
-                "confidence_required": debug.get("confidence_required"),
-                "horizon": horizon_bucket(remaining)})
-    # Strategy C: cheap NO (mirror of B on the NO side: 1 - bid <= 0.40).
-    if bid is not None and (1.0 - bid) <= CHEAP_NO_MAX_ASK and remaining >= 30:
-        side = "NO"
-        fair = 1.0 - fair_up
-        paid = 1.0 - bid
-        sized = size_for_target(paid, theta, target_usd=target_usd)
-        if sized:
-            contracts, stake = sized
-            signals.append({
-                "strategy": "C_cheap_no", "side": side, "paid_price": paid,
-                "fair_prob": fair, "edge": fair - paid,
-                "contracts": contracts, "gross_stake": stake,
-                "theta_gross": theta, "target_profit_usd": target_usd,
-                "confidence": debug.get("confidence"),
-                "confidence_required": debug.get("confidence_required"),
-                "horizon": horizon_bucket(remaining)})
-    # Strategy D: fade an overextended projection (|z| >= FADE_Z_MIN),
-    # trading opposite to the stretched direction; vol-gated.
-    z = debug.get("z")
-    if vol_ok and z is not None and abs(z) >= FADE_Z_MIN and remaining >= 30:
-        stretched_up = z > 0
-        side = "NO" if stretched_up else "YES"
-        fair = (1.0 - fair_up) if stretched_up else fair_up
-        paid = (1.0 - bid) if stretched_up and bid is not None else \
-            (ask if (not stretched_up) and ask is not None else None)
-        if paid is not None:
-            edge = fair - paid
-            sized = size_for_target(paid, theta, target_usd=target_usd)
-            if sized:
-                contracts, stake = sized
-                signals.append({
-                    "strategy": "D_fade", "side": side, "paid_price": paid,
-                    "fair_prob": fair, "edge": edge,
-                    "contracts": contracts, "gross_stake": stake,
-                    "theta_gross": theta, "target_profit_usd": target_usd,
-                    "confidence": debug.get("confidence"),
-                    "confidence_required": debug.get("confidence_required"),
-                    "horizon": horizon_bucket(remaining),
-                    "fade_of_z": round(z, 2),
-                    "fade_edge": round(edge, 4)})
     return signals, debug
 
 

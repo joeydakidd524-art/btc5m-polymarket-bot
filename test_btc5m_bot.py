@@ -254,7 +254,7 @@ class TestLearning(unittest.TestCase):
         self.assertLess(d3["z"], d1["z"])
 
 
-class TestNewStrategies(unittest.TestCase):
+class TestStrategyAOnly(unittest.TestCase):
     def _market(self):
         return {"feeCoefficient": 0.0695,
                 "assetPriceTerms": {"priceToBeat": {"value": "100.0"}}}
@@ -265,55 +265,23 @@ class TestNewStrategies(unittest.TestCase):
             ticks[t] = 100.0 if t < start else 100.0 + (end_val - 100.0) * ((t - start) / 299.0)
         return [{"timestamp": t, "close": f"{ticks[t]:.6f}"} for t in sorted(ticks)]
 
-    def test_cheap_no_c(self):
+    def test_only_a_projection_emitted(self):
         start = 1_700_000_100 - (1_700_000_100 % 300)
         candles = self._flat_candles(start)
-        signals, debug = b.evaluate_window(start, self._market(), 0.65, 0.95,
+        signals, debug = b.evaluate_window(start, self._market(), 0.65, 0.70,
                                             candles, start + 270)
-        cs = [s for s in signals if s["strategy"] == "C_cheap_no"]
-        self.assertEqual(len(cs), 1)
-        self.assertEqual(cs[0]["side"], "NO")
-        self.assertAlmostEqual(cs[0]["paid_price"], 0.35)  # 1 - bid
-        self.assertTrue(debug["vol_gate_ok"])
+        self.assertTrue(all(s["strategy"] == "A_projection" for s in signals))
+        self.assertNotIn("vol_gate_ok", debug)
 
-    def test_fade_d_when_overextended(self):
+    def test_removed_strategies_not_emitted(self):
         start = 1_700_000_100 - (1_700_000_100 % 300)
-        ticks = {}
-        for t in range(start - 240, start + 300):
-            if t < start:
-                ticks[t] = 100.0
-            else:
-                ticks[t] = 100.0 + 60.0 * ((t - start) / 299.0)
-        candles = [{"timestamp": t, "close": f"{ticks[t]:.6f}"} for t in sorted(ticks)]
-        signals, debug = b.evaluate_window(start, self._market(), 0.50, 0.55,
-                                            candles, start + 270)
-        self.assertIsNotNone(debug.get("z"))
-        self.assertGreaterEqual(abs(debug["z"]), b.FADE_Z_MIN)
-        ds = [s for s in signals if s["strategy"] == "D_fade"]
-        self.assertEqual(len(ds), 1)
-        # z > 0 (over-extended UP projection) -> fade is NO, paid = 1 - bid
-        self.assertEqual(ds[0]["side"], "NO")
-        self.assertAlmostEqual(ds[0]["paid_price"], 0.50)
-        self.assertTrue(debug["vol_gate_ok"])
-
-    def test_vol_gate_skips_model_trading(self):
-        start = 1_700_000_100 - (1_700_000_100 % 300)
-        ticks = {}
-        t = start - 240
-        while t < start + 240:
-            ticks[t] = 100.0
-            t += 1
-        for i in range(30):
-            ticks[start + 240 + i] = 100.0 + 1000.0 * (i + 1)
-        candles = [{"timestamp": t, "close": f"{ticks[t]:.6f}"} for t in sorted(ticks)]
-        signals, debug = b.evaluate_window(start, self._market(), 0.55, 0.95,
-                                            candles, start + 270)
-        self.assertFalse(debug["vol_gate_ok"])
-        model = [s for s in signals if s["strategy"] in ("A_projection", "D_fade")]
-        self.assertEqual(model, [])
-        # B/C (price-triggered) are not vol-gated
-        self.assertEqual([s["strategy"] for s in signals if s["strategy"].startswith(("B", "C"))],
-                         [])
+        candles = self._flat_candles(start)
+        signals, _ = b.evaluate_window(start, self._market(), 0.65, 0.95,
+                                       candles, start + 270)
+        names = {s["strategy"] for s in signals}
+        self.assertNotIn("B_cheap_yes", names)
+        self.assertNotIn("C_cheap_no", names)
+        self.assertNotIn("D_fade", names)
 
 
 class TestWhaleDetection(unittest.TestCase):
