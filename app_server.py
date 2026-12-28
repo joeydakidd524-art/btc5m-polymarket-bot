@@ -76,8 +76,14 @@ def bot_state():
         except (ValueError, OSError):
             pid = None
     running = bool(pid and pid_alive(pid))
+    ks = None
+    try:
+        ks = bot.kill_switch_reason()
+    except Exception:
+        ks = {"triggered": False, "reason": None}
     return {"running": running, "pid": pid if running else None,
-            "stopped_by_kill_switch": bot.STOP_FILE.exists()}
+            "stopped_by_kill_switch": bot.STOP_FILE.exists(),
+            "kill_switch": ks}
 
 
 def start_bot():
@@ -403,6 +409,9 @@ def _compute_snapshot():
                 "sigma_multiplier": learned_now.get("sigma_multiplier", 1.0),
                 "confidence_mode": "full_window_historical",
                 "no_time_lock": True,
+                "max_daily_loss_usd": bot.MAX_DAILY_LOSS_USD,
+                "max_drawdown_pct": bot.MAX_DRAWDOWN_PCT,
+                "paper_bankroll_usd": bot.PAPER_BANKROLL_USD,
             }}
     try:
         data["live"] = live_snapshot()
@@ -414,6 +423,10 @@ def _compute_snapshot():
     data["learning"] = learning_summary()
     data["data_coverage"] = data_coverage()
     data["whales"] = whale_watch()
+    try:
+        data["risk"] = bot.kill_switch_reason()
+    except Exception:
+        data["risk"] = {"triggered": False, "reason": None}
     live = data.get("live") or {}
     series = live.get("series") or []
     data["market_context"] = {

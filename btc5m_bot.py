@@ -51,6 +51,11 @@ LOG_DIR = BASE / "logs"
 STOP_FILE = BASE / "STOP"
 GATEWAY = "https://gateway.polymarket.us/v1"
 
+# Risk kill switch (paper safety / discipline)
+PAPER_BANKROLL_USD = float(os.environ.get("PAPER_BANKROLL_USD", "100"))
+MAX_DAILY_LOSS_USD = float(os.environ.get("MAX_DAILY_LOSS_USD", "10"))
+MAX_DRAWDOWN_PCT = float(os.environ.get("MAX_DRAWDOWN_PCT", "10"))  # % of bankroll peak
+
 # ---- enforced parameter table (change here, nowhere else) ----
 TARGET_PROFIT = 1.00            # USD profit targeted per winning trade
 MAX_STAKE_PER_WINDOW = 5.00     # USD max gross stake (price*qty + gross fee)
@@ -1729,6 +1734,68 @@ def run_once():
     return signals, debug
 
 
+
+def _trade_day_et(ts):
+    try:
+        from zoneinfo import ZoneInfo
+        dt = datetime.datetime.fromisoformat(str(ts).replace("Z","+00:00"))
+        return dt.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    except Exception:
+        return str(ts)[:10]
+
+
+def risk_metrics():
+    trades = _load_jsonl(LOG_DIR / "paper_trades.jsonl")
+    settled = _load_jsonl(LOG_DIR / "resolutions.jsonl")
+    res = {r["market_slug"]: (r["priceToBeat"], r["settlementPrice"]) for r in settled}
+    done = [t for t in settle_paper_trades(trades, res) if t.get("outcome") in ("won","lost")]
+    done.sort(key=lambda x: x.get("ts") or "")
+    equity = PAPER_BANKROLL_USD
+    peak = equity
+    max_dd_usd = 0.0
+    max_dd_pct = 0.0
+    daily_pnl = {}
+    for t in done:
+        pnl = float(t.get("pnl_net_of_rebate") or 0.0)
+        equity += pnl
+        peak = max(peak, equity)
+        dd = peak - equity
+        max_dd_usd = max(max_dd_usd, dd)
+        max_dd_pct = max(max_dd_pct, (dd / peak * 100) if peak > 0 else 0.0)
+        day = _trade_day_et(t.get("ts"))
+        daily_pnl[day] = round(daily_pnl.get(day, 0.0) + pnl, 4)
+    today = _trade_day_et(datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"))
+    today_pnl = daily_pnl.get(today, 0.0)
+    return {
+        "bankroll_usd": PAPER_BANKROLL_USD,
+        "equity_usd": round(equity, 4),
+        "peak_equity_usd": round(peak, 4),
+        "max_drawdown_usd": round(max_dd_usd, 4),
+        "max_drawdown_pct": round(max_dd_pct, 4),
+        "today_pnl_usd": round(today_pnl, 4),
+        "today": today,
+        "max_daily_loss_usd": MAX_DAILY_LOSS_USD,
+        "max_drawdown_pct_limit": MAX_DRAWDOWN_PCT,
+        "daily_loss_breached": today_pnl <= -abs(MAX_DAILY_LOSS_USD),
+        "drawdown_breached": max_dd_pct >= abs(MAX_DRAWDOWN_PCT),
+    }
+
+
+def kill_switch_reason():
+    m = risk_metrics()
+    reasons = []
+    if m["daily_loss_breached"]:
+        reasons.append(f"daily loss {m['today_pnl_usd']:+.2f} exceeded -${abs(MAX_DAILY_LOSS_USD):.2f}")
+    if m["drawdown_breached"]:
+        reasons.append(f"drawdown {m['max_drawdown_pct']:.2f}% exceeded {abs(MAX_DRAWDOWN_PCT):.2f}%")
+    if reasons:
+        try:
+            STOP_FILE.touch(exist_ok=True)
+        except Exception:
+            pass
+        return {"triggered": True, "reason": "; ".join(reasons), "metrics": m}
+    return {"triggered": False, "reason": None, "metrics": m}
+
 def run_loop(max_windows=None):
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     seen = {(t["strategy"], t["market_slug"])
@@ -1750,6 +1817,10 @@ def run_loop(max_windows=None):
     while True:
         if STOP_FILE.exists():
             print("STOP file present — halting.")
+            return
+        ks = kill_switch_reason()
+        if ks.get("triggered"):
+            print(f"KILL SWITCH: {ks['reason']} — halting.", flush=True)
             return
         start = window_start()
         if cur_start != start:
