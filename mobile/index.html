@@ -93,17 +93,17 @@
   [data-section-id]{-webkit-tap-highlight-color:transparent}
   .dragging{opacity:.55;transform:scale(.98);outline:1px dashed rgba(126,168,255,.7);user-select:none;-webkit-user-select:none}
   .swipe-shell{padding:0;overflow:hidden}
-  .swipe-tabs{display:flex;gap:8px;padding:12px 14px 0}
-  .swipe-tab{flex:1;border:1px solid #26324a;background:#111826;color:#c9d3e6;border-radius:999px;padding:8px 10px;font-size:12px;font-weight:700}
-  .swipe-tab.active{background:#1a2740;border-color:#3a64ad;color:#fff}
+  .swipe-tabs{display:flex;gap:8px;padding:0 14px 14px}
+  .swipe-tab{flex:1;border:1px solid #2a3242;background:#151922;color:#8b96ab;border-radius:999px;padding:8px 10px;font-size:12px;font-weight:700}
+  .swipe-tab.active{background:#1c2230;border-color:#3a455a;color:#e8ecf3}
   .swipe-track{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;-webkit-overflow-scrolling:touch;scroll-behavior:smooth}
   .swipe-track::-webkit-scrollbar{display:none}
-  .swipe-slide{min-width:100%;scroll-snap-align:start;padding:0 14px 16px;box-sizing:border-box}
+  .swipe-slide{min-width:100%;scroll-snap-align:start;padding:14px 14px 10px;box-sizing:border-box}
   .swipe-slide>.card{margin:0;padding:0;border:0;background:transparent}
   .swipe-slide>details.card{margin:0;padding:0;border:0;background:transparent}
-  .swipe-dots{display:flex;justify-content:center;gap:6px;padding:0 0 12px}
+  .swipe-dots{display:flex;justify-content:center;gap:6px;padding:0 0 10px}
   .swipe-dots span{width:7px;height:7px;border-radius:50%;background:#3a445a}
-  .swipe-dots span.active{background:#7ea8ff}
+  .swipe-dots span.active{background:#e8ecf3}
   .drop-before{box-shadow:0 -3px 0 #4f8df7}
   .drop-after{box-shadow:0 3px 0 #4f8df7}
   .reorder-hint{font-size:10px;color:var(--mut);margin:-4px 2px 10px}
@@ -126,10 +126,6 @@
 <p class="reorder-hint">Tip: press and hold a section, then drag to move it up or down.</p>
 
 <div class="card swipe-shell" data-section-id="live-whales">
-  <div class="swipe-tabs">
-    <button class="swipe-tab active" data-slide="0" type="button">Current window</button>
-    <button class="swipe-tab" data-slide="1" type="button">Whale watch</button>
-  </div>
   <div class="swipe-track" id="swipeTrack">
     <div class="swipe-slide">
 <section class="card" aria-label="Live window and signal">
@@ -196,6 +192,10 @@
     </div>
   </div>
   <div class="swipe-dots" id="swipeDots"><span class="active"></span><span></span></div>
+  <div class="swipe-tabs">
+    <button class="swipe-tab active" data-slide="0" type="button">Current window</button>
+    <button class="swipe-tab" data-slide="1" type="button">Whale watch</button>
+  </div>
 </div>
 
 
