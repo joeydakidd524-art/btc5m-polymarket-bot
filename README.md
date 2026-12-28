@@ -3,6 +3,14 @@
 Built for **one market only**: Polymarket US `BTC Up or Down 5m`.
 Dry-run by default. This code has never placed a live order.
 
+## Share as a live web app (no app store, $0)
+
+1. Open: https://render.com/deploy?repo=https://github.com/joeydakidd524-art/btc5m-polymarket-bot
+2. Click **Deploy** (free plan).
+3. Share your Render URL (example: `https://btc5m-polymarket-bot.onrender.com`). Anyone can open it on phone/desktop and "Add to Home Screen".
+
+The live page shows charts/numbers from that hosted server. (Free Render services may sleep when idle; first open can take ~30-60s.)
+
 ## Extracted facts (docs.polymarket.us, verified live 2026-12-28)
 
 | Item | Value |
