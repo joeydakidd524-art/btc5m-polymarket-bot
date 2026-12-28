@@ -121,7 +121,7 @@
     <h1>BTC 5m Up or Down</h1>
     <div class="sub">Polymarket US · paper trading · BRTI</div>
   </div>
-  <span id="botPill" class="pill off">BOT OFF</span>
+  <button id="botPill" class="pill off" type="button" style="cursor:pointer;border:none">BOT OFF</button>
 </header>
 <p class="reorder-hint">Tip: press and hold a section, then drag to move it up or down.</p>
 
@@ -226,19 +226,6 @@
 </details>
 
 
-
-<details class="card" aria-label="Paper bot control" data-section-id="bot">
-  <summary>Paper bot controls <span class="sub">tap to expand</span></summary>
-  <div class="inner">
-  <div class="btns">
-    <button class="act start" id="startBtn">▶ Start paper bot</button>
-    <button class="act stop" id="stopBtn">■ STOP kill switch</button>
-  </div>
-  <div class="toast" id="toast"></div>
-  <p class="note" id="botNote">The paper bot logs hypothetical trades only — no real money, no API keys. It keeps running in the background while this app is closed. Signals also fire a phone notification (allow notifications when asked).</p>
-  <button class="act start hide" id="installBtn" style="width:100%;margin-top:8px">Install app</button>
-  </div>
-</details>
 
 <details class="card" aria-label="Settings" data-section-id="settings">
   <summary>Settings (read-only) <span class="sub">tap to expand</span></summary>
@@ -454,10 +441,11 @@ function tickClock(){
 
 function render(d){
   const live = d.live || {}, bot = d.bot || {}, paper = d.paper || {};
-  $("botPill").textContent = bot.running ? "● BOT RUNNING" : "○ BOT OFF";
-  $("botPill").className = "pill " + (bot.running ? "on" : "off");
-  $("startBtn").disabled = !!bot.running;
-  $("stopBtn").disabled = !bot.running && !bot.stopped_by_kill_switch;
+  const pill = $("botPill");
+  const armed = window._stopArmed;
+  pill.textContent = bot.running ? (armed ? "TAP TO CONFIRM STOP" : "● BOT RUNNING") : "○ BOT OFF";
+  pill.className = "pill " + (bot.running ? (armed ? "off" : "on") : "off");
+  pill.title = bot.running ? "Tap to stop bot" : "Tap to start bot";
 
   if (d.server_time){
     serverOffset = d.server_time - Date.now()/1000;
@@ -777,35 +765,44 @@ async function post(path){
   const r = await fetch(API_BASE + path, {method:"POST"});
   return r.json();
 }
-$("startBtn").onclick = async () => {
-  try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission(); } catch(e){}
-  $("toast").textContent = "Starting paper bot…";
-  const out = await post("/api/bot/start");
-  $("toast").textContent = out.started ? `Paper bot started (pid ${out.pid}).` : (out.note || "Already running.");
-  refresh();
-};
-$("stopBtn").onclick = async () => {
-  if (!stopArmed){
-    stopArmed = true; $("stopBtn").textContent = "Tap again to confirm STOP"; $("stopBtn").classList.add("armed");
-    stopTimer = setTimeout(()=>{ stopArmed=false; $("stopBtn").textContent="■ STOP kill switch"; $("stopBtn").classList.remove("armed"); }, 4000);
-    return;
+window._stopArmed = false;
+let _stopTimer = null;
+$("botPill").onclick = async () => {
+  try {
+    const st = await fetch(API_BASE + "/api/bot/status").then(r=>r.json());
+    const running = !!st.running;
+    if (!running){
+      try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission(); } catch(e){}
+      await post("/api/bot/start");
+      window._stopArmed = false;
+      refresh(true);
+      return;
+    }
+    if (!window._stopArmed){
+      window._stopArmed = true;
+      clearTimeout(_stopTimer);
+      _stopTimer = setTimeout(()=>{ window._stopArmed=false; refresh(false); }, 4000);
+      refresh(false);
+      return;
+    }
+    window._stopArmed = false;
+    clearTimeout(_stopTimer);
+    await post("/api/bot/stop");
+    refresh(true);
+  } catch(e){
+    $("windowStatus").textContent = "bot action failed";
   }
-  clearTimeout(stopTimer); stopArmed = false;
-  $("stopBtn").textContent = "■ STOP kill switch"; $("stopBtn").classList.remove("armed");
-  $("toast").textContent = "Stopping bot (kill switch)…";
-  await post("/api/bot/stop");
-  $("toast").textContent = "Bot stopped. No new paper trades will be logged.";
-  refresh();
 };
 
 let deferredInstall = null;
 window.addEventListener("beforeinstallprompt", e => {
-  e.preventDefault(); deferredInstall = e; $("installBtn").classList.remove("hide");
+  e.preventDefault(); deferredInstall = e; const b=$("installBtn"); if(b) b.classList.remove("hide");
 });
-$("installBtn").onclick = async () => {
+const installBtn = $("installBtn");
+if (installBtn) installBtn.onclick = async () => {
   if (!deferredInstall) return;
   deferredInstall.prompt();
-  await deferredInstall.userChoice; deferredInstall = null; $("installBtn").classList.add("hide");
+  await deferredInstall.userChoice; deferredInstall = null; installBtn.classList.add("hide");
 };
 
 function connectStream(){
