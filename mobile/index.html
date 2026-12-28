@@ -813,13 +813,22 @@ window.addEventListener("resize", ()=>{ if (lastLive) drawChart(lastLive); });
 
 // Independent, non-dying loops: smooth local clock + fallback poll watchdog.
 setInterval(tickClock, 250);
+let lastRolloverFetch = 0;
 setInterval(()=>{
   if (document.hidden) return;
   const now = Date.now();
   const rem = clockEnd ? Math.max(0, clockEnd - nowServer()) : 999;
-  const interval = !streamConnected ? (rem <= 150 ? 1500 : 2500) : 8000;
+  // Around window rollover, force fast refresh so the next 5m chart appears immediately.
+  const rollover = clockEnd ? (nowServer() >= clockEnd - 1) : false;
+  const interval = rollover ? 1000 : (!streamConnected ? (rem <= 150 ? 1500 : 2500) : 4000);
+  if (rollover && now - lastRolloverFetch > 1200){
+    lastRolloverFetch = now;
+    lastPollAt = now;
+    refresh(true);
+    return;
+  }
   if (now - lastPollAt >= interval && !inflight){
-    lastPollAt = now; refresh(false);
+    lastPollAt = now; refresh(rollover);
   }
   if (!streamConnected && now - (lastStreamTry||0) >= 6000) connectStream();
 }, 500);
