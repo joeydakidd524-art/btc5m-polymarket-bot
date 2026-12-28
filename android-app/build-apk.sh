@@ -53,6 +53,7 @@ cat > "$WORK/AndroidManifest.xml" <<'EOF'
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.btc5mpaperbot.app">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher"
         android:theme="@style/AppTheme" android:allowBackup="false"
         android:usesCleartextTraffic="true" android:networkSecurityConfig="@xml/network_security_config">
@@ -70,7 +71,15 @@ EOF
 cat > "$WORK/src/com/btc5mpaperbot/app/MainActivity.java" <<'EOF'
 package com.btc5mpaperbot.app;
 import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -82,6 +91,35 @@ import android.webkit.WebViewClient;
 public class MainActivity extends Activity {
     private WebView web;
     private boolean wasPaused = false;
+    private static final String SIGNAL_CHANNEL = "btc5m_signals";
+    private static final int NOTIF_PERM_REQUEST = 1001;
+
+    private void postSignalNotification(String title, String body) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                       != PackageManager.PERMISSION_GRANTED) return;
+            NotificationManager nm = (NotificationManager)
+                getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            if (Build.VERSION.SDK_INT >= 26) {
+                nm.createNotificationChannel(new NotificationChannel(
+                    SIGNAL_CHANNEL, "Trade signals", NotificationManager.IMPORTANCE_HIGH));
+            }
+            PendingIntent pi = PendingIntent.getActivity(this, 0,
+                new Intent(this, MainActivity.class),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            Notification n = new Notification.Builder(this, SIGNAL_CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(title == null ? "BTC 5m signal" : title)
+                .setContentText(body == null ? "" : body)
+                .setStyle(new Notification.BigTextStyle().bigText(body))
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build();
+            nm.notify((String.valueOf(title) + String.valueOf(body)).hashCode(), n);
+        } catch (Exception ignored) {}
+    }
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -112,6 +150,18 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
+        web.addJavascriptInterface(new Object() {
+            @JavascriptInterface public void notify(String title, String body) {
+                postSignalNotification(title, body);
+            }
+        }, "AndroidBot");
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                   != PackageManager.PERMISSION_GRANTED) {
+            try { requestPermissions(
+                new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
+                NOTIF_PERM_REQUEST); } catch (Exception ignored) {}
+        }
         web.loadUrl("file:///android_asset/index.html");
         setContentView(web);
     }
@@ -156,7 +206,7 @@ EOF
 javac -cp "$ANDROID_JAR" -d "$WORK/classes" "$WORK/src/com/btc5mpaperbot/app/MainActivity.java"
 d8 --lib "$ANDROID_JAR" --output "$WORK/dex" $(find "$WORK/classes" -name '*.class')
 aapt2 compile --dir "$WORK/res" -o "$WORK/res.zip"
-aapt2 link -o "$WORK/app-unsigned.apk" --version-code 1 --version-name 1.0 -I "$ANDROID_JAR" \
+aapt2 link -o "$WORK/app-unsigned.apk" --version-code 2 --version-name 1.1 -I "$ANDROID_JAR" \
   --manifest "$WORK/AndroidManifest.xml" -A "$WORK/assets" \
   --min-sdk-version 26 --target-sdk-version 35 --auto-add-overlay "$WORK/res.zip"
 (cd "$WORK/dex" && zip -q "$WORK/app-unsigned.apk" classes.dex)

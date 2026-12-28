@@ -56,7 +56,11 @@ MIN_EDGE = 0.08                 # fair_prob - ask(paid) must exceed this
 TRADE_REMAINING_MIN = 20        # seconds left: open trade zone at 130s left
 TRADE_REMAINING_MAX = 130
 MIN_ABS_DIFF_FRAC = 0.0002      # min |proj - baseline| as fraction of priceToBeat
-MIN_SIGMA_PROJ = 3.00           # USD floor for projected-settlement sigma
+MIN_SIGMA_PROJ = 10.00          # USD floor for projected-settlement sigma.
+                                # The candle series deviates from published
+                                # stamps by up to ~$35 in fast moves (see
+                                # calibration.jsonl); floor stays conservative
+                                # until logged calibration justifies lowering.
 REBATE_KEEP = 0.30              # pay 30% of gross taker fee during 70% rebate promo
 POLL_SECONDS = 5
 CHEAP_YES_MAX_ASK = 0.40        # strategy B trigger (docs example rule)
@@ -107,6 +111,26 @@ def fetch_bbo(market_slug):
     d = http_get_json(f"{GATEWAY}/markets/{urllib.parse.quote(market_slug)}/bbo")
     md = d.get("marketData") or {}
     return _px(md.get("bestBid")), _px(md.get("bestAsk"))
+
+
+def get_bid_ask(market):
+    """Best bid/ask for a market dict.
+
+    Prefer the dedicated GET /v1/markets/{slug}/bbo quote (live; can serve
+    a cached value up to ~30s old). The bestBidQuote/bestAskQuote embedded
+    in the event payload are a snapshot from event sync at window start
+    (ep3SyncedAt == windowStart) and go stale all window long — verified
+    live 2026-12-28 (embedded 0.47/0.48 vs BBO 0.41/0.42 at 05:56 UTC).
+    Fall back to the embedded quotes only when /bbo errors (it serves
+    cached 404s for the first minute or so of a newly listed window).
+    """
+    try:
+        bid, ask = fetch_bbo(market["slug"])
+        if bid is not None or ask is not None:
+            return bid, ask
+    except Exception:
+        pass
+    return _px(market.get("bestBidQuote")), _px(market.get("bestAskQuote"))
 
 
 def fetch_brti_candles(frm, to):
@@ -170,6 +194,35 @@ def norm_cdf(z):
     return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
 
+def reconstruct_ticks(candles):
+    """Recover exact BRTI 1s ticks from asset-price candle closes.
+
+    Verified 2026-12-28: every 1S candle has open=high=low=close and
+    tickCount=60 — the close is the trailing 60-tick mean M_t of BRTI.
+    Ticks obey x_t = 60*(M_t - M_{t-1}) + x_{t-60}. The first 60 ticks of
+    a contiguous segment are unknown (initialisation), which adds ONE
+    constant offset to every reconstructed 60s average; that constant
+    cancels in (final-minute avg - pre-window avg) and is removed against
+    the published priceToBeat. Returns {ts: tick} or None if the candles
+    don't contain a >=120s contiguous segment ending at the last candle.
+    """
+    closes = {int(c["timestamp"]): float(c["close"]) for c in candles}
+    if len(closes) < 120:
+        return None
+    ts = sorted(closes)
+    i = len(ts) - 1
+    while i > 0 and ts[i] - ts[i - 1] == 1:
+        i -= 1
+    seg = ts[i:]
+    if len(seg) < 120:
+        return None
+    x = {t: closes[t] for t in seg[:60]}
+    for prev, cur in zip(seg, seg[1:]):
+        if cur not in x:
+            x[cur] = 60.0 * (closes[cur] - closes[prev]) + x[cur - 60]
+    return x
+
+
 def project_settlement(candles, start, now):
     """Project settlement from BRTI candles. Returns dict or None.
 
@@ -180,18 +233,25 @@ def project_settlement(candles, start, now):
     closes = {int(c["timestamp"]): float(c["close"]) for c in candles}
     if not closes:
         return None
-    pre = [closes[t] for t in range(start - 60, start) if t in closes]
+    # Prefer reconstructed exact ticks (see reconstruct_ticks); the raw
+    # closes are trailing 60-tick means and lag in fast moves (errors to
+    # ~$35). Fall back to closes when reconstruction isn't possible.
+    ticks = reconstruct_ticks(candles)
+    recon = ticks is not None and min(ticks) <= start - 60
+    src = ticks if recon else closes
+    pre = [src[t] for t in range(start - 60, start) if t in src]
     if len(pre) < 30:
         return None
     series_pre_avg = sum(pre) / len(pre)
     end = start + 300
-    locked = [closes[t] for t in range(end - 60, min(now, end)) if t in closes]
-    current = closes[max(closes)]
+    locked = [src[t] for t in range(end - 60, min(now, end)) if t in src]
+    current = src[max(src)]
     k = 60 - len(locked)
     proj = (sum(locked) + current * k) / 60.0
-    # 1s sigma from recent consecutive diffs (series is smoothed -> floor applied later)
-    ts_sorted = sorted(closes)
-    diffs = [closes[b] - closes[a] for a, b in zip(ts_sorted, ts_sorted[1:])
+    # 1s sigma from recent consecutive diffs of the source series
+    # (reconstructed ticks when available; raw closes are smoothed -> floor later)
+    ts_sorted = sorted(src)
+    diffs = [src[b] - src[a] for a, b in zip(ts_sorted, ts_sorted[1:])
              if b - a == 1]
     sigma_1s = statistics.pstdev(diffs) if len(diffs) >= 20 else 0.0
     gap = max(0, (end - 60) - now)
@@ -204,6 +264,7 @@ def project_settlement(candles, start, now):
         "locked_n": len(locked),
         "sigma_1s": sigma_1s,
         "sigma_projected_raw": sigma,
+        "recon_used": recon,
     }
 
 
@@ -301,6 +362,7 @@ def evaluate_window(start, market, bid, ask, candles, now):
     fair_up = norm_cdf(z)
     debug.update({"sigma_used": sigma, "z": z, "fair_up": fair_up,
                   "min_abs_diff": min_abs_diff,
+                  "projected_settlement_corrected": ptb + diff,
                   "diff_vs_published_ptb": proj["projected_settlement"] - ptb})
 
     # Strategy A: settlement projection, last TRADE_REMAINING_MAX..MIN seconds
@@ -312,7 +374,8 @@ def evaluate_window(start, market, bid, ask, candles, now):
             sides.append(("NO", 1.0 - fair_up, 1.0 - bid))  # NO ask = 1 - YES bid
         for side, fair, paid in sides:
             edge = fair - paid
-            agree = (diff > 0) == (proj["projected_settlement"] - ptb > 0)
+            agree = True if proj.get("recon_used") else \
+                (diff > 0) == (proj["projected_settlement"] - ptb > 0)
             if (edge >= MIN_EDGE and abs(diff) >= min_abs_diff
                     and agree and paid <= 0.85):
                 sized = size_for_target(paid, theta)
@@ -336,6 +399,77 @@ def evaluate_window(start, market, bid, ask, candles, now):
                 "contracts": contracts, "gross_stake": stake,
                 "theta_gross": theta})
     return signals, debug
+
+
+VERDICT_LOCK_REMAINING_S = 35  # lock the per-window verdict with 35s left
+
+
+def window_verdict(signals, debug, a_trade, market_slug, now):
+    """One locked verdict per 5-minute window: the app's primary signal.
+
+    BUY_UP / BUY_DOWN when strategy A fired this window (paper trade already
+    logged, or firing on this poll); otherwise NO_TRADE with the reason.
+    Pure function — unit-tested.
+    """
+    base = {
+        "market_slug": market_slug,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "remaining_s": debug.get("remaining_s"),
+        "priceToBeat": debug.get("priceToBeat"),
+        "projected_settlement_corrected": debug.get("projected_settlement_corrected"),
+        "diff_vs_series": debug.get("diff_vs_series_pre"),
+        "fair_up": debug.get("fair_up"),
+        "bid_yes": debug.get("bid_yes"), "ask_yes": debug.get("ask_yes"),
+    }
+    src = a_trade
+    source = "A_paper_trade_this_window"
+    if src is None:
+        src = next((s for s in signals if s["strategy"] == "A_projection"), None)
+        source = "A_signal_at_lock"
+    if src is not None:
+        # Invalidation: an earlier entry whose side the CURRENT projection
+        # now rates below 50% must not be signalled at lock (verified live:
+        # 0555 window flipped to fair-Up 53% by lock after a BUY_DOWN entry).
+        fair_up_now = debug.get("fair_up")
+        side_fair_now = None
+        if fair_up_now is not None:
+            side_fair_now = fair_up_now if src["side"] == "YES" else 1.0 - fair_up_now
+        if side_fair_now is not None and side_fair_now < 0.50:
+            return {**base, "action": "NO_TRADE", "side": None, "paid_price": None,
+                    "fair_prob": None, "edge": None, "contracts": None,
+                    "gross_stake": None, "max_paid_price": None,
+                    "source": "invalidated_at_lock",
+                    "reason": (f"Earlier {src['side']} entry invalidated at lock: "
+                               f"current fair for that side is "
+                               f"{side_fair_now*100:.0f}%. Do not trade.")}
+        # Is the entry still available near its price at lock time?
+        cur_paid = None
+        if src["side"] == "YES":
+            cur_paid = debug.get("ask_yes")
+        elif debug.get("bid_yes") is not None:
+            cur_paid = 1.0 - debug["bid_yes"]
+        max_paid = round(src["paid_price"] + 0.02, 2)
+        return {**base, "action": "BUY_UP" if src["side"] == "YES" else "BUY_DOWN",
+                "side": src["side"], "paid_price": src["paid_price"],
+                "fair_prob": src["fair_prob"], "edge": src["edge"],
+                "contracts": src["contracts"], "gross_stake": src["gross_stake"],
+                "max_paid_price": max_paid,
+                "entry_still_valid": (cur_paid is None or cur_paid <= max_paid),
+                "paid_at_lock": cur_paid,
+                "source": source,
+                "reason": "Projection edge >= 8c after fees; sized for $1 profit, $5 cap."}
+    diff = debug.get("diff_vs_series_pre")
+    if debug.get("priceToBeat") is None or debug.get("fair_up") is None:
+        reason = "No published priceToBeat / BRTI yet at lock time."
+    elif diff is not None and abs(diff) < (debug.get("min_abs_diff") or 0):
+        reason = (f"Too close to the price to beat: projected diff "
+                  f"${diff:+.2f} is under the ${debug.get('min_abs_diff'):.2f} minimum.")
+    else:
+        reason = "No side cleared the 8c edge-after-fees bar at lock time."
+    return {**base, "action": "NO_TRADE", "side": None, "paid_price": None,
+            "fair_prob": None, "edge": None, "contracts": None,
+            "gross_stake": None, "max_paid_price": None,
+            "source": "no_signal", "reason": reason}
 
 
 def settle_paper_trades(trades, resolutions):
@@ -390,8 +524,8 @@ def run_once():
     apt = market.get("assetPriceTerms") or {}
     print(f"window {apt.get('windowStart')}..{apt.get('windowEnd')}  "
           f"status={market.get('status')}  market={market_slug}")
-    bid, ask = fetch_bbo(market["slug"])
-    candles = fetch_brti_candles(start - 60, now)
+    bid, ask = get_bid_ask(market)
+    candles = fetch_brti_candles(start - 180, now)
     signals, debug = evaluate_window(start, market, bid, ask, candles, now)
     print(json.dumps(debug, indent=2, default=str))
     print(f"signals this poll: {signals or 'none'}")
@@ -402,6 +536,9 @@ def run_loop(max_windows=None):
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     seen = {(t["strategy"], t["market_slug"])
             for t in _load_jsonl(LOG_DIR / "paper_trades.jsonl")}
+    a_trades = {t["market_slug"]: t for t in _load_jsonl(LOG_DIR / "paper_trades.jsonl")
+                if t.get("strategy") == "A_projection"}
+    verdicts_done = {v["market_slug"] for v in _load_jsonl(LOG_DIR / "verdicts.jsonl")}
     windows_done = 0
     cur_start = None
     print("BTC 5m paper bot running DRY (no live orders will be sent). "
@@ -420,8 +557,8 @@ def run_loop(max_windows=None):
             market = fetch_market(start)
             if market and market.get("status") == "MARKET_STATUS_OPEN":
                 now = int(time.time())
-                bid, ask = fetch_bbo(market["slug"])
-                candles = fetch_brti_candles(start - 60, now)
+                bid, ask = get_bid_ask(market)
+                candles = fetch_brti_candles(start - 180, now)
                 signals, debug = evaluate_window(start, market, bid, ask, candles, now)
                 for sig in signals:
                     key = (sig["strategy"], market["slug"])
@@ -432,12 +569,25 @@ def run_loop(max_windows=None):
                              "window_start": start,
                              "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}
                     _append_jsonl(LOG_DIR / "paper_trades.jsonl", trade)
+                    if sig["strategy"] == "A_projection":
+                        a_trades[market["slug"]] = trade
                     send_order({"marketSlug": market["slug"], "side": sig["side"],
                                 "paid_price": sig["paid_price"],
                                 "contracts": sig["contracts"]})
                     print(f"PAPER {sig['strategy']} {sig['side']} "
                           f"paid={sig['paid_price']:.2f} fair={sig['fair_prob']:.2f} "
-                          f"contracts={sig['contracts']:.2f} stake=${sig['gross_stake']:.2f}")
+                          f"contracts={sig['contracts']:.2f} stake=${sig['gross_stake']:.2f}", flush=True)
+                # Lock one verdict per window (the app's primary signal)
+                if (0 < debug.get("remaining_s", 999) <= VERDICT_LOCK_REMAINING_S
+                        and market["slug"] not in verdicts_done
+                        and debug.get("priceToBeat") is not None):
+                    verdict = window_verdict(signals, debug,
+                                             a_trades.get(market["slug"]),
+                                             market["slug"], now)
+                    _append_jsonl(LOG_DIR / "verdicts.jsonl", verdict)
+                    verdicts_done.add(market["slug"])
+                    print(f"VERDICT {verdict['action']} {market['slug']} "
+                          f"fair_up={verdict.get('fair_up')} {verdict['reason']}", flush=True)
             # resolve windows that ended ~75s ago
             old = start - 300
             ev_old = fetch_market(old)
@@ -451,9 +601,32 @@ def run_loop(max_windows=None):
                         _append_jsonl(LOG_DIR / "resolutions.jsonl",
                                       {"market_slug": ev_old["slug"],
                                        "priceToBeat": ptb, "settlementPrice": settle})
+                        # Calibration: how exact is the BRTI candle series vs
+                        # the published stamps? err_diff drives sigma honesty.
+                        try:
+                            cs = fetch_brti_candles(old - 180, old + 300)
+                            by = reconstruct_ticks(cs) or \
+                                {int(c["timestamp"]): float(c["close"]) for c in cs}
+                            pre = [by[t] for t in range(old - 60, old) if t in by]
+                            fin = [by[t] for t in range(old + 240, old + 300) if t in by]
+                            if len(pre) >= 30 and len(fin) >= 30:
+                                ptb_s = sum(pre) / len(pre)
+                                set_s = sum(fin) / len(fin)
+                                _append_jsonl(LOG_DIR / "calibration.jsonl", {
+                                    "market_slug": ev_old["slug"],
+                                    "ptb_published": ptb, "ptb_series": round(ptb_s, 2),
+                                    "settle_published": settle,
+                                    "settle_series": round(set_s, 2),
+                                    "err_diff": round((set_s - ptb_s) - (settle - ptb), 2),
+                                    "err_ptb": round(ptb_s - ptb, 2),
+                                    "err_settle": round(set_s - settle, 2)})
+                        except Exception:
+                            pass  # calibration is best-effort; resolution already saved
         except Exception as e:  # keep the paper loop alive; never retry orders here
             print(f"poll error (continuing): {type(e).__name__}: {e}", file=sys.stderr)
-        time.sleep(POLL_SECONDS)
+        # Poll faster inside the trade/verdict zone (BBO can lag; 2s > 5s there)
+        _rem = (window_start() + 300) - int(time.time())
+        time.sleep(2 if 0 < _rem <= 150 else POLL_SECONDS)
 
 
 def main():

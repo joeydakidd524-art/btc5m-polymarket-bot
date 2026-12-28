@@ -48,14 +48,37 @@ class TestMath(unittest.TestCase):
 
 class TestProjection(unittest.TestCase):
     def _candles(self, start):
+        # Real shape: candle close = trailing 60-tick mean of BRTI ticks.
+        # Synthetic ticks: 100 before window, 110 from window start on.
+        ticks = {t: (100.0 if t < start else 110.0)
+                 for t in range(start - 240, start + 270)}
         out = []
-        for i in range(60):  # pre-window minute at 100.0
-            out.append({"timestamp": start - 60 + i, "close": "100.0"})
-        for i in range(240):  # window minutes at 110.0
-            out.append({"timestamp": start + i, "close": "110.0"})
-        for i in range(30):  # final minute locked at 110.0
-            out.append({"timestamp": start + 240 + i, "close": "110.0"})
+        for t in range(start - 60, start + 270):
+            m = sum(ticks[t - 59 + i] for i in range(60)) / 60.0
+            out.append({"timestamp": t, "close": f"{m:.6f}"})
         return out
+
+    def test_reconstruct_ticks_diff_is_exact(self):
+        # Ticks with per-second variation; closes are trailing-60 means.
+        # Reconstruction has an unknown constant offset, but 60s-average
+        # DIFFERENCES must cancel it exactly.
+        start = 1_700_000_100 - (1_700_000_100 % 300)
+        ticks = {}
+        v = 100.0
+        for t in range(start - 300, start + 300):
+            v += ((t * 7919) % 11) - 5  # deterministic wiggle in [-5, +5]
+            ticks[t] = v
+        candles = [{"timestamp": t,
+                    "close": f"{sum(ticks[t-59+i] for i in range(60))/60.0:.10f}"}
+                   for t in range(start - 180, start + 300)]
+        recon = b.reconstruct_ticks(candles)
+        self.assertIsNotNone(recon)
+        def avg(mp, a, b):
+            vals = [mp[t] for t in range(a, b)]
+            return sum(vals) / len(vals)
+        true_diff = avg(ticks, start + 240, start + 300) - avg(ticks, start - 60, start)
+        recon_diff = avg(recon, start + 240, start + 300) - avg(recon, start - 60, start)
+        self.assertAlmostEqual(recon_diff, true_diff, places=6)
 
     def test_projection_diff(self):
         import time
@@ -64,8 +87,8 @@ class TestProjection(unittest.TestCase):
         proj = b.project_settlement(self._candles(start), start, now)
         self.assertIsNotNone(proj)
         self.assertAlmostEqual(proj["series_pre_avg"], 100.0)
-        self.assertAlmostEqual(proj["projected_settlement"], 110.0)
-        self.assertAlmostEqual(proj["diff_vs_series_pre"], 10.0)
+        self.assertAlmostEqual(proj["projected_settlement"], 110.0, places=2)
+        self.assertAlmostEqual(proj["diff_vs_series_pre"], 10.0, places=2)
         self.assertEqual(proj["locked_n"], 30)
 
 
@@ -103,6 +126,56 @@ class TestPaperPnl(unittest.TestCase):
         self.assertAlmostEqual(out[0]["pnl_net_of_rebate"], 0.99, places=2)
         self.assertEqual(out[1]["outcome"], "lost")
         self.assertLess(out[1]["pnl_net_of_rebate"], -0.99)
+
+
+class TestVerdict(unittest.TestCase):
+    def _debug(self, **kw):
+        d = {"remaining_s": 35, "priceToBeat": 100.0,
+             "projected_settlement_corrected": 110.0, "diff_vs_series_pre": 10.0,
+             "fair_up": 0.9, "bid_yes": 0.8, "ask_yes": 0.82, "min_abs_diff": 9.0}
+        d.update(kw); return d
+
+    def test_buy_up_from_a_paper_trade(self):
+        trade = {"side": "YES", "paid_price": 0.60, "fair_prob": 0.85, "edge": 0.25,
+                 "contracts": 2.5, "gross_stake": 1.6}
+        v = b.window_verdict([], self._debug(), trade, "m1", 1_700_000_000)
+        self.assertEqual(v["action"], "BUY_UP")
+        self.assertEqual(v["source"], "A_paper_trade_this_window")
+        self.assertAlmostEqual(v["max_paid_price"], 0.62)
+
+    def test_buy_down_from_signal_at_lock(self):
+        sig = {"strategy": "A_projection", "side": "NO", "paid_price": 0.70,
+               "fair_prob": 0.85, "edge": 0.15, "contracts": 3.0, "gross_stake": 2.2}
+        v = b.window_verdict([sig], self._debug(fair_up=0.15), None, "m2", 1_700_000_000)
+        self.assertEqual(v["action"], "BUY_DOWN")
+        self.assertEqual(v["source"], "A_signal_at_lock")
+
+    def test_earlier_entry_invalidated_at_lock(self):
+        trade = {"side": "NO", "paid_price": 0.34, "fair_prob": 0.67, "edge": 0.33,
+                 "contracts": 1.5, "gross_stake": 0.56}
+        v = b.window_verdict([], self._debug(fair_up=0.53, ask_yes=0.22, bid_yes=0.21),
+                             trade, "mX", 1_700_000_000)
+        self.assertEqual(v["action"], "NO_TRADE")  # NO fair now 1-.53=.47 < 50%
+        self.assertEqual(v["source"], "invalidated_at_lock")
+
+    def test_entry_still_valid_flag(self):
+        trade = {"side": "YES", "paid_price": 0.60, "fair_prob": 0.85, "edge": 0.25,
+                 "contracts": 2.5, "gross_stake": 1.6}
+        v = b.window_verdict([], self._debug(fair_up=0.9, ask_yes=0.95, bid_yes=0.9),
+                             trade, "mY", 1_700_000_000)
+        self.assertEqual(v["action"], "BUY_UP")
+        self.assertFalse(v["entry_still_valid"])  # ask ran to 0.95 > max pay 0.62
+
+    def test_no_trade_too_close(self):
+        v = b.window_verdict([], self._debug(diff_vs_series_pre=1.0, fair_up=0.55),
+                             None, "m3", 1_700_000_000)
+        self.assertEqual(v["action"], "NO_TRADE")
+        self.assertIn("Too close", v["reason"])
+
+    def test_no_trade_no_edge(self):
+        v = b.window_verdict([], self._debug(), None, "m4", 1_700_000_000)
+        self.assertEqual(v["action"], "NO_TRADE")
+        self.assertIn("8c edge", v["reason"])
 
 
 if __name__ == "__main__":

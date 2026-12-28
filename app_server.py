@@ -128,6 +128,50 @@ def paper_summary():
             "per_strategy": per, "recent": recent}
 
 
+def verdict_summary():
+    """Per-window locked verdicts (BUY_UP/BUY_DOWN/NO_TRADE) with outcomes."""
+    rows = bot._load_jsonl(LOGS / "verdicts.jsonl")
+    res = {r["market_slug"]: (r["priceToBeat"], r["settlementPrice"])
+           for r in bot._load_jsonl(LOGS / "resolutions.jsonl")}
+    out, trades, wins, resolved_trades = [], 0, 0, 0
+    for v in reversed(rows):
+        r = res.get(v["market_slug"])
+        outcome = "pending"
+        if r:
+            ptb, settle = r
+            up_wins = settle >= ptb - 1e-9
+            v = {**v, "would_up": bool(up_wins)}
+            if v["action"] == "BUY_UP":
+                outcome = "won" if up_wins else "lost"
+            elif v["action"] == "BUY_DOWN":
+                outcome = "lost" if up_wins else "won"
+            else:
+                outcome = "no_trade"
+        if v["action"] in ("BUY_UP", "BUY_DOWN"):
+            trades += 1
+            if outcome in ("won", "lost"):
+                resolved_trades += 1
+                wins += 1 if outcome == "won" else 0
+        out.append({**v, "outcome": outcome})
+    return {"total": len(rows), "trade_signals": trades,
+            "trade_wins": wins, "resolved_trade_signals": resolved_trades,
+            "trade_win_rate": round(wins / resolved_trades, 4) if resolved_trades else 0.0,
+            "no_trade": len(rows) - trades,
+            "recent": out[:12]}
+
+
+def calibration_summary():
+    """How exact the BRTI candle series is vs Polymarket's published stamps."""
+    rows = bot._load_jsonl(LOGS / "calibration.jsonl")
+    if not rows:
+        return {"windows": 0, "mae_diff_usd": None, "mae_ptb_usd": None}
+    n = len(rows)
+    return {"windows": n,
+            "mae_diff_usd": round(sum(abs(r["err_diff"]) for r in rows) / n, 2),
+            "mae_ptb_usd": round(sum(abs(r["err_ptb"]) for r in rows) / n, 2),
+            "mae_settle_usd": round(sum(abs(r["err_settle"]) for r in rows) / n, 2)}
+
+
 def live_snapshot():
     start = bot.window_start()
     now = int(time.time())
@@ -135,11 +179,16 @@ def live_snapshot():
     if not market:
         return {"error": "current market not found", "window_start": start}
     apt = market.get("assetPriceTerms") or {}
-    bid, ask = bot.fetch_bbo(market["slug"])
-    candles = bot.fetch_brti_candles(start - 60, now)
+    bid, ask = bot.get_bid_ask(market)
+    candles = bot.fetch_brti_candles(start - 180, now)
     signals, debug = bot.evaluate_window(start, market, bid, ask, candles, now)
-    series = [{"t": int(c["timestamp"]), "c": float(c["close"])}
-              for c in candles if int(c["timestamp"]) >= start]
+    ticks = bot.reconstruct_ticks(candles)
+    if ticks:
+        series = [{"t": t, "c": round(v, 2)} for t, v in sorted(ticks.items())
+                  if t >= start]
+    else:
+        series = [{"t": int(c["timestamp"]), "c": float(c["close"])}
+                  for c in candles if int(c["timestamp"]) >= start]
     return {
         "window_start": start, "window_end": start + 300, "now": now,
         "remaining_s": start + 300 - now,
@@ -149,6 +198,8 @@ def live_snapshot():
         "price_to_beat": debug.get("priceToBeat"),
         "current_brti": debug.get("current_brti"),
         "projected_settlement": debug.get("projected_settlement"),
+        "projected_settlement_corrected": debug.get("projected_settlement_corrected"),
+        "chart": apt.get("chart"),
         "diff_vs_price_to_beat": debug.get("diff_vs_published_ptb"),
         "fair_up": debug.get("fair_up"),
         "z": debug.get("z"),
@@ -173,12 +224,22 @@ def status_snapshot(force=False):
                     "cheap_yes_max_ask": bot.CHEAP_YES_MAX_ASK,
                     "max_contracts": bot.MAX_CONTRACTS,
                     "fee_rebate_keep": bot.REBATE_KEEP,
+                    "min_sigma_proj_usd": bot.MIN_SIGMA_PROJ,
+                    "verdict_lock_remaining_s": bot.VERDICT_LOCK_REMAINING_S,
                 }}
         try:
             data["live"] = live_snapshot()
         except Exception as e:  # gateway hiccup: app still shows P&L/bot state
             data["live"] = {"error": f"{type(e).__name__}: {e}"}
         data["paper"] = paper_summary()
+        data["verdicts"] = verdict_summary()
+        data["calibration"] = calibration_summary()
+        cur = data.get("live") or {}
+        slug = cur.get("market_slug")
+        recent = data["verdicts"]["recent"]
+        data["live"]["verdict"] = next(
+            (v for v in recent if v["market_slug"] == slug), None) \
+            if isinstance(cur, dict) else None
         _cache.update(ts=time.time(), data=data)
         return data
 
@@ -217,7 +278,8 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/api/status":
             return self._json(status_snapshot())
         if path == "/api/report":
-            return self._json(paper_summary())
+            return self._json({**paper_summary(), "verdicts": verdict_summary(),
+                               "calibration": calibration_summary()})
         if path == "/api/health":
             return self._json({"ok": True, "bot": bot_state()})
         if path in ("/", ""):

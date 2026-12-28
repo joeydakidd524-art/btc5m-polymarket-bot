@@ -19,10 +19,16 @@ Dry-run by default. This code has never placed a live order.
 | Public data | `gateway.polymarket.us`: `/events/slug/{slug}`, `/markets/{slug}/bbo`, `/asset-prices/history` — no keys |
 | Live orders | `api.polymarket.us`, SDK `polymarket-us` (PyPI), keys `POLYMARKET_KEY_ID` / `POLYMARKET_SECRET_KEY` from polymarket.us/developer. **No sandbox — every order is real money** |
 
-Caveat found during verification: the asset-prices candle series does not
-exactly reproduce published priceToBeat/settlement (off by up to ~$4 in
-samples). The bot therefore uses the series' **own** pre-window average as
-its baseline and requires the published priceToBeat to agree on sign.
+Exact-chart reconstruction (verified live): every 1S asset-price candle has
+open=high=low=close with tickCount=60 — the close is a **trailing 60-tick
+mean** of BRTI, not the tick itself, so raw candle averages deviate from
+published stamps by up to ~$35 in fast moves. The bot reconstructs the exact
+ticks via `x[t] = 60·(M[t] − M[t−1]) + x[t−60]`; the unknown initialisation
+constant cancels against the published priceToBeat. Live calibration
+(`logs/calibration.jsonl`) shows settlement-diff error **0.00** on
+reconstructed windows vs −$29/+$37 before. Quotes come from the dedicated
+`/bbo` endpoint (the quotes embedded in the event payload are a
+start-of-window snapshot and go stale — verified live).
 
 ## The $1-per-5-minutes math (read this before going live)
 
@@ -84,6 +90,19 @@ Debug-signed sideload APK for this device (same javac/aapt2/d8 pipeline as
 AMGPICKZ); install by tapping the APK, or from `/sdcard/Download/BTC5mBot.apk`
 after a build. Updates install over the previous build (same signing key in
 `android-app/build-local/debug.keystore` — keep that file with the project).
+
+## Signals (every window)
+
+At **0:35 remaining** the bot locks one verdict per 5-minute window —
+`BUY_UP`, `BUY_DOWN`, or `NO_TRADE` with a reason — logged to
+`logs/verdicts.jsonl` and shown in the app's signal card + history, every
+window, whether or not a paper trade fired. An earlier entry whose side the
+current projection rates below 50% at lock is **invalidated** (no signal).
+Trade verdicts carry entry price, max pay, fair %, edge, contracts and stake
+for the $1 target, plus `entry_still_valid` if the price already ran away.
+The app fires a phone notification (native Android notification in the APK,
+browser notification in the PWA) and vibration on each new verdict —
+allow notifications when the app asks.
 
 ## Mobile app (PWA)
 
