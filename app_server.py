@@ -113,7 +113,8 @@ def stop_bot(timeout_s=10):
 
 
 def paper_summary():
-    trades = bot._load_jsonl(LOGS / "paper_trades.jsonl")
+    trades = [t for t in bot._load_jsonl(LOGS / "paper_trades.jsonl")
+              if t.get("strategy") == "A_projection"]
     res_rows = bot._load_jsonl(LOGS / "resolutions.jsonl")
     res = {r["market_slug"]: (r["priceToBeat"], r["settlementPrice"]) for r in res_rows}
     settled = [t for t in bot.settle_paper_trades(trades, res)
