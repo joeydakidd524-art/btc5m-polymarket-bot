@@ -121,7 +121,7 @@
     <h1>BTC 5m Up or Down</h1>
     <div class="sub">Polymarket US · paper trading · BRTI</div>
   </div>
-  <button id="botPill" class="pill off" type="button" style="cursor:pointer;border:none">BOT OFF</button>
+  <button id="botPill" class="pill off" type="button" style="cursor:pointer;border:none;outline:none;-webkit-tap-highlight-color:transparent;appearance:none">BOT OFF</button>
 </header>
 <p class="reorder-hint">Tip: press and hold a section, then drag to move it up or down.</p>
 
@@ -442,10 +442,9 @@ function tickClock(){
 function render(d){
   const live = d.live || {}, bot = d.bot || {}, paper = d.paper || {};
   const pill = $("botPill");
-  const armed = window._stopArmed;
-  pill.textContent = bot.running ? (armed ? "TAP TO CONFIRM STOP" : "● BOT RUNNING") : "○ BOT OFF";
-  pill.className = "pill " + (bot.running ? (armed ? "off" : "on") : "off");
-  pill.title = bot.running ? "Tap to stop bot" : "Tap to start bot";
+  pill.textContent = bot.running ? "● BOT RUNNING" : "● BOT OFF";
+  pill.className = "pill " + (bot.running ? "on" : "off");
+  pill.title = bot.running ? "Tap to turn bot off" : "Tap to turn bot on";
 
   if (d.server_time){
     serverOffset = d.server_time - Date.now()/1000;
@@ -765,32 +764,23 @@ async function post(path){
   const r = await fetch(API_BASE + path, {method:"POST"});
   return r.json();
 }
-window._stopArmed = false;
-let _stopTimer = null;
 $("botPill").onclick = async () => {
+  const pill = $("botPill");
   try {
     const st = await fetch(API_BASE + "/api/bot/status").then(r=>r.json());
     const running = !!st.running;
+    pill.disabled = true;
     if (!running){
       try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission(); } catch(e){}
       await post("/api/bot/start");
-      window._stopArmed = false;
-      refresh(true);
-      return;
+    } else {
+      await post("/api/bot/stop");
     }
-    if (!window._stopArmed){
-      window._stopArmed = true;
-      clearTimeout(_stopTimer);
-      _stopTimer = setTimeout(()=>{ window._stopArmed=false; refresh(false); }, 4000);
-      refresh(false);
-      return;
-    }
-    window._stopArmed = false;
-    clearTimeout(_stopTimer);
-    await post("/api/bot/stop");
-    refresh(true);
+    await refresh(true);
   } catch(e){
     $("windowStatus").textContent = "bot action failed";
+  } finally {
+    pill.disabled = false;
   }
 };
 
