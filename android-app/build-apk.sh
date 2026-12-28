@@ -1,0 +1,172 @@
+#!/bin/sh
+# Build a sideloadable debug APK on this Android device (Termux aapt2/d8/zipalign/apksigner).
+# Same hand-linked pipeline as mobile/player-props-board/build-device-apk.sh in OpenCodeGameStudios.
+# Output: build-local/BTC5mBot-debug.apk (debug-signed; installs over previous builds of same package).
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+BOT="$(dirname "$ROOT")"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+ANDROID_JAR="${ANDROID_JAR:-$HOME/android-sdk/platforms/android-36/android.jar}"
+OUT_DIR="$ROOT/build-local"
+mkdir -p "$OUT_DIR" "$WORK/src/com/btc5mpaperbot/app" "$WORK/assets" \
+         "$WORK/res/values" "$WORK/res/xml" "$WORK/classes" "$WORK/dex"
+cp -r "$ROOT/res/." "$WORK/res/"
+cp "$BOT/mobile/index.html" "$WORK/assets/index.html"
+cp "$BOT/mobile/icon-192.png" "$WORK/assets/icon-192.png"
+cp "$BOT/mobile/apple-touch-icon.png" "$WORK/assets/apple-touch-icon.png"
+cp "$ROOT/offline.html" "$WORK/assets/offline.html"
+
+printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' \
+  '<resources><string name="app_name">BTC 5m Bot</string></resources>' > "$WORK/res/values/strings.xml"
+
+cat > "$WORK/res/values/themes.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B0E14</item>
+        <item name="android:statusBarColor">#0B0E14</item>
+        <item name="android:navigationBarColor">#0B0E14</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>
+EOF
+
+cat > "$WORK/res/xml/network_security_config.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
+EOF
+
+cat > "$WORK/AndroidManifest.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.btc5mpaperbot.app">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher"
+        android:theme="@style/AppTheme" android:allowBackup="false"
+        android:usesCleartextTraffic="true" android:networkSecurityConfig="@xml/network_security_config">
+        <activity android:name=".MainActivity" android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+EOF
+
+cat > "$WORK/src/com/btc5mpaperbot/app/MainActivity.java" <<'EOF'
+package com.btc5mpaperbot.app;
+import android.app.Activity;
+import android.os.Bundle;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
+/** BTC 5m Bot shell: loads the bundled dashboard (assets/index.html).
+ *  In APK mode the page calls the bot server at http://127.0.0.1:8765
+ *  (see API_BASE in index.html). If that server is not running the page
+ *  itself shows how to start it in Termux. */
+public class MainActivity extends Activity {
+    private WebView web;
+    private boolean wasPaused = false;
+
+    @Override protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        web = new WebView(this);
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setAllowFileAccess(true);
+        s.setAllowContentAccess(true);
+        // Bundled file:// shell must be able to fetch http://127.0.0.1:8765/api/*
+        s.setAllowUniversalAccessFromFileURLs(true);
+        s.setAllowFileAccessFromFileURLs(true);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        s.setSafeBrowsingEnabled(true);
+        s.setBuiltInZoomControls(false);
+        s.setDisplayZoomControls(false);
+        s.setTextZoom(100);
+        web.setScrollbarFadingEnabled(false);
+        web.setBackgroundColor(0xFF0B0E14);
+        web.setFocusable(true);
+        web.setFocusableInTouchMode(true);
+        getWindow().setStatusBarColor(0xFF0B0E14);
+        getWindow().setNavigationBarColor(0xFF0B0E14);
+        web.setWebViewClient(new WebViewClient() {
+            @Override public boolean onRenderProcessGone(WebView v,
+                    android.webkit.RenderProcessGoneDetail detail) {
+                try { recreate(); } catch (Exception ignored) {}
+                return true;
+            }
+        });
+        web.loadUrl("file:///android_asset/index.html");
+        setContentView(web);
+    }
+
+    @Override public void onBackPressed() {
+        if (web != null && web.canGoBack()) web.goBack();
+        else super.onBackPressed();
+    }
+
+    @Override protected void onPause() {
+        wasPaused = true;
+        super.onPause();
+        try { if (web != null) { web.onPause(); web.pauseTimers(); } } catch (Exception ignored) {}
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        try {
+            if (web != null) {
+                web.onResume();
+                web.resumeTimers();
+                if (wasPaused) {
+                    web.evaluateJavascript(
+                        "(function(){try{return (document && document.body && document.body.children && document.body.children.length) ? 'ok' : 'blank';}catch(e){return 'blank';}})()",
+                        value -> {
+                            try { if (value != null && value.indexOf("blank") >= 0) web.reload(); }
+                            catch (Exception ignored) {}
+                        });
+                }
+            }
+        } catch (Exception ignored) {}
+        wasPaused = false;
+    }
+
+    @Override protected void onDestroy() {
+        try { if (web != null) web.destroy(); } catch (Exception ignored) {}
+        super.onDestroy();
+    }
+}
+EOF
+
+javac -cp "$ANDROID_JAR" -d "$WORK/classes" "$WORK/src/com/btc5mpaperbot/app/MainActivity.java"
+d8 --lib "$ANDROID_JAR" --output "$WORK/dex" $(find "$WORK/classes" -name '*.class')
+aapt2 compile --dir "$WORK/res" -o "$WORK/res.zip"
+aapt2 link -o "$WORK/app-unsigned.apk" --version-code 1 --version-name 1.0 -I "$ANDROID_JAR" \
+  --manifest "$WORK/AndroidManifest.xml" -A "$WORK/assets" \
+  --min-sdk-version 26 --target-sdk-version 35 --auto-add-overlay "$WORK/res.zip"
+(cd "$WORK/dex" && zip -q "$WORK/app-unsigned.apk" classes.dex)
+KS="$OUT_DIR/debug.keystore"
+if [ ! -f "$KS" ]; then
+  keytool -genkeypair -keystore "$KS" -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+    -storepass android -keypass android -dname "CN=Android Debug,O=BTC 5m Bot,C=US" >/dev/null 2>&1
+fi
+zipalign -f -p 4 "$WORK/app-unsigned.apk" "$WORK/app-aligned.apk"
+apksigner sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
+  --out "$OUT_DIR/BTC5mBot-debug.apk" "$WORK/app-aligned.apk"
+apksigner verify --print-certs "$OUT_DIR/BTC5mBot-debug.apk" | head -3
+echo "Built: $OUT_DIR/BTC5mBot-debug.apk"

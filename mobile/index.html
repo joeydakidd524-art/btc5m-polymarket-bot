@@ -141,6 +141,8 @@
 
 <script>
 const $ = id => document.getElementById(id);
+// Web/PWA: same-origin API. Android APK: shell is file://, API is the local server.
+const API_BASE = location.protocol === "file:" ? "http://127.0.0.1:8765" : "";
 const fmt$ = (v, d=2) => v == null ? "—" : "$" + Number(v).toLocaleString(undefined,{minimumFractionDigits:d, maximumFractionDigits:d});
 const fmt2 = v => v == null ? "—" : Number(v).toFixed(2);
 const fmtCents = v => v == null ? "—" : Number(v).toFixed(2);
@@ -258,13 +260,13 @@ function render(d){
 
 async function refresh(){
   try {
-    const r = await fetch("/api/status", {cache:"no-store"});
+    const r = await fetch(API_BASE + "/api/status", {cache:"no-store"});
     render(await r.json());
-  } catch(e){ $("diffNote").textContent = "App server unreachable — is app_server.py running?"; }
+  } catch(e){ $("diffNote").textContent = "Bot server unreachable — in Termux run: cd ~/projects/btc5m-polymarket-bot && python3 app_server.py"; }
 }
 
 async function post(path){
-  const r = await fetch(path, {method:"POST"});
+  const r = await fetch(API_BASE + path, {method:"POST"});
   return r.json();
 }
 $("startBtn").onclick = async () => {

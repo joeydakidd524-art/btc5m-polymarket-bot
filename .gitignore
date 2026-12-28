@@ -2,3 +2,4 @@ logs/
 __pycache__/
 STOP
 .env
+android-app/build-local/

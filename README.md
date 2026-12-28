@@ -68,6 +68,23 @@ touch STOP                       # kill switch: halts new paper trades
 
 Logs: `logs/paper_trades.jsonl`, `logs/resolutions.jsonl`, `logs/orders.jsonl` (dry would-sends).
 
+## Android app (APK)
+
+Installable Android app (`BTC 5m Bot`, package `com.btc5mpaperbot.app`) wrapping
+the dashboard below in a WebView. It bundles the page and talks to the local
+bot server at `http://127.0.0.1:8765` — so `app_server.py` still needs to be
+running in Termux (one command: `cd ~/projects/btc5m-polymarket-bot && python3 app_server.py`)
+for live data. If it isn't, the app opens and tells you exactly that.
+
+```bash
+sh android-app/build-apk.sh   # -> android-app/build-local/BTC5mBot-debug.apk
+```
+
+Debug-signed sideload APK for this device (same javac/aapt2/d8 pipeline as
+AMGPICKZ); install by tapping the APK, or from `/sdcard/Download/BTC5mBot.apk`
+after a build. Updates install over the previous build (same signing key in
+`android-app/build-local/debug.keystore` — keep that file with the project).
+
 ## Mobile app (PWA)
 
 ```bash
