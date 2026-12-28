@@ -92,6 +92,18 @@
   .card .inner{margin-top:10px}
   [data-section-id]{-webkit-tap-highlight-color:transparent}
   .dragging{opacity:.55;transform:scale(.98);outline:1px dashed rgba(126,168,255,.7);user-select:none;-webkit-user-select:none}
+  .swipe-shell{padding:0;overflow:hidden}
+  .swipe-tabs{display:flex;gap:8px;padding:12px 14px 0}
+  .swipe-tab{flex:1;border:1px solid #26324a;background:#111826;color:#c9d3e6;border-radius:999px;padding:8px 10px;font-size:12px;font-weight:700}
+  .swipe-tab.active{background:#1a2740;border-color:#3a64ad;color:#fff}
+  .swipe-track{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;-webkit-overflow-scrolling:touch;scroll-behavior:smooth}
+  .swipe-track::-webkit-scrollbar{display:none}
+  .swipe-slide{min-width:100%;scroll-snap-align:start;padding:0 14px 16px;box-sizing:border-box}
+  .swipe-slide>.card{margin:0;padding:0;border:0;background:transparent}
+  .swipe-slide>details.card{margin:0;padding:0;border:0;background:transparent}
+  .swipe-dots{display:flex;justify-content:center;gap:6px;padding:0 0 12px}
+  .swipe-dots span{width:7px;height:7px;border-radius:50%;background:#3a445a}
+  .swipe-dots span.active{background:#7ea8ff}
   .drop-before{box-shadow:0 -3px 0 #4f8df7}
   .drop-after{box-shadow:0 3px 0 #4f8df7}
   .reorder-hint{font-size:10px;color:var(--mut);margin:-4px 2px 10px}
@@ -113,7 +125,14 @@
 </header>
 <p class="reorder-hint">Tip: press and hold a section, then drag to move it up or down.</p>
 
-<section class="card" aria-label="Live window and signal" data-section-id="live">
+<div class="card swipe-shell" data-section-id="live-whales">
+  <div class="swipe-tabs">
+    <button class="swipe-tab active" data-slide="0" type="button">Current window</button>
+    <button class="swipe-tab" data-slide="1" type="button">Whale watch</button>
+  </div>
+  <div class="swipe-track" id="swipeTrack">
+    <div class="swipe-slide">
+<section class="card" aria-label="Live window and signal">
   <h2>Current window</h2>
   <div class="count"><span id="countdown">--:--</span> <small>left</small></div>
   <div class="bar"><i id="progress"></i></div>
@@ -141,7 +160,7 @@
   <div class="signal wait" id="signalBox" aria-live="polite">Watching for an edge… Strategy A only trades when confidence and edge are strong enough.</div>
 </section>
 
-<details class="card" open aria-label="Paper results" data-section-id="results">
+<details class="card" open aria-label="Paper results">
   <summary>Paper results &amp; chart calibration <span class="sub">A only</span></summary>
   <div class="inner">
   <div id="stratList"><p class="note">No resolved paper trades yet. Start the bot and let it run across windows.</p></div>
@@ -149,6 +168,35 @@
   <div id="tradeList"></div>
   </div>
 </details>
+    </div>
+    <div class="swipe-slide">
+<div class="card" aria-label="Whale watch" style="padding:0;border:0;background:transparent">
+  <h2 style="font-size:12px;font-weight:700;color:#dce3f2;margin:0 0 10px">Whale watch — big money movement</h2>
+  <div class="inner">
+  <p class="note" id="whaleNote">Watching recent BTC spot trades and order book pressure.</p>
+  <p class="note">External context only (Binance spot/futures). It can help explain sharp 5-minute wicks, but it does <b>not</b> change the Polymarket/BRTI trading signal.</p>
+  <div class="grid" id="whaleStats">
+    <div class="stat"><div class="k">Buy flow</div><div class="v" id="whaleBuy">—</div></div>
+    <div class="stat"><div class="k">Sell flow</div><div class="v" id="whaleSell">—</div></div>
+    <div class="stat"><div class="k">Net flow</div><div class="v" id="whaleNet">—</div></div>
+    <div class="stat"><div class="k">Order book</div><div class="v" id="whaleBook">—</div></div>
+    <div class="stat"><div class="k">Aggressive taker (spot)</div><div class="v" id="whaleTakerSpot">—</div></div>
+    <div class="stat"><div class="k">Futures taker (5m)</div><div class="v" id="whaleTakerFut">—</div></div>
+  </div>
+  <div id="whaleAlert" class="signal wait" style="margin-top:12px">No whale alert right now.</div>
+  <div class="grid" id="moveContext" style="margin-top:12px">
+    <div class="stat"><div class="k">5m range / cascade risk</div><div class="v" id="ctxMove">—</div></div>
+    <div class="stat"><div class="k">Liquidity timing</div><div class="v" id="ctxTiming">—</div></div>
+  </div>
+  <p class="note" id="ctxNote" style="margin-top:8px"></p>
+  <div id="whaleList" style="margin-top:10px"><p class="note">Loading recent trades…</p></div>
+  <div id="whaleLargest" style="margin-top:10px"></div>
+  </div>
+</div>
+    </div>
+  </div>
+  <div class="swipe-dots" id="swipeDots"><span class="active"></span><span></span></div>
+</div>
 
 
 
@@ -177,29 +225,7 @@
   </div>
 </details>
 
-<details class="card" aria-label="Whale watch" data-section-id="whales">
-  <summary>Whale watch — big money movement <span class="sub">tap to expand</span></summary>
-  <div class="inner">
-  <p class="note" id="whaleNote">Watching recent BTC spot trades and order book pressure.</p>
-  <p class="note">External context only (Binance spot/futures). It can help explain sharp 5-minute wicks, but it does <b>not</b> change the Polymarket/BRTI trading signal.</p>
-  <div class="grid" id="whaleStats">
-    <div class="stat"><div class="k">Buy flow</div><div class="v" id="whaleBuy">—</div></div>
-    <div class="stat"><div class="k">Sell flow</div><div class="v" id="whaleSell">—</div></div>
-    <div class="stat"><div class="k">Net flow</div><div class="v" id="whaleNet">—</div></div>
-    <div class="stat"><div class="k">Order book</div><div class="v" id="whaleBook">—</div></div>
-    <div class="stat"><div class="k">Aggressive taker (spot)</div><div class="v" id="whaleTakerSpot">—</div></div>
-    <div class="stat"><div class="k">Futures taker (5m)</div><div class="v" id="whaleTakerFut">—</div></div>
-  </div>
-  <div id="whaleAlert" class="signal wait" style="margin-top:12px">No whale alert right now.</div>
-  <div class="grid" id="moveContext" style="margin-top:12px">
-    <div class="stat"><div class="k">5m range / cascade risk</div><div class="v" id="ctxMove">—</div></div>
-    <div class="stat"><div class="k">Liquidity timing</div><div class="v" id="ctxTiming">—</div></div>
-  </div>
-  <p class="note" id="ctxNote" style="margin-top:8px"></p>
-  <div id="whaleList" style="margin-top:10px"><p class="note">Loading recent trades…</p></div>
-  <div id="whaleLargest" style="margin-top:10px"></div>
-  </div>
-</details>
+
 
 <details class="card" aria-label="Paper bot control" data-section-id="bot">
   <summary>Paper bot controls <span class="sub">tap to expand</span></summary>
@@ -976,6 +1002,33 @@ function initSectionReorder(){
   document.addEventListener("touchcancel", cleanup, {passive:true});
 }
 
+function initSwipeDeck(){
+  const track = document.getElementById('swipeTrack');
+  if (!track) return;
+  const tabs = Array.from(document.querySelectorAll('.swipe-tab[data-slide]'));
+  const dots = Array.from(document.querySelectorAll('#swipeDots span'));
+  function setActive(i){
+    tabs.forEach((t,idx)=>t.classList.toggle('active', idx===i));
+    dots.forEach((d,idx)=>d.classList.toggle('active', idx===i));
+  }
+  function go(i){
+    const w = track.clientWidth || 1;
+    track.scrollTo({left: i*w, behavior:'smooth'});
+    setActive(i);
+  }
+  tabs.forEach(t=>t.addEventListener('click', ()=>go(Number(t.dataset.slide||0))));
+  let raf = null;
+  track.addEventListener('scroll', ()=>{
+    if (raf) return;
+    raf = requestAnimationFrame(()=>{
+      raf=null;
+      const w = track.clientWidth || 1;
+      const i = Math.round(track.scrollLeft / w);
+      setActive(Math.max(0, Math.min(1, i)));
+    });
+  }, {passive:true});
+}
+initSwipeDeck();
 initSectionReorder();
 connectStream();
 refresh(true);
