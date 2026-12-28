@@ -996,6 +996,7 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 "theta_gross": theta, "target_profit_usd": target_usd,
                 "confidence": conf, "confidence_required": req,
                 "horizon": horizon_bucket(remaining),
+                "remaining_s": remaining,
                 "market_risk": ctx.get("risk_level"),
                 "forced_learning_trade": forced})
             return True
@@ -1019,22 +1020,42 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
         # Forced learning mode: take one trade per window, but only when the
         # model has a real direction and we've seen enough of the window.
         # This avoids early coin-flip entries like the 17:25Z loss.
+        # Self-corrects from actual loss patterns (including forced-trade losses).
         if not picked and sides:
             best = max(sides, key=lambda x: (x[1], -(x[2] or 999)))  # highest model fair
             side, fair, paid = best
             edge = fair - paid
             min_fair = 0.52 if remaining <= 120 else 0.55
+            # tighten based on learned loss history
+            ts_stats = (learned or {}).get("trade_stats") or {}
+            forced_n = int(ts_stats.get("forced_n") or 0)
+            forced_losses = int(ts_stats.get("forced_losses") or 0)
+            forced_loss_rate = (forced_losses / forced_n) if forced_n >= 5 else None
+            if forced_loss_rate is not None and forced_loss_rate > 0.55:
+                min_fair += 0.04
+            if forced_loss_rate is not None and forced_loss_rate > 0.65:
+                min_fair += 0.04
+            # pattern-specific: losses for this horizon force stricter entry
+            loss_patterns = (learned or {}).get("loss_patterns") or {}
+            hname = horizon_bucket(remaining)
+            horizon_loss_n = sum(int(v.get("n") or 0) for k, v in loss_patterns.items() if f":{hname}:" in k)
+            if horizon_loss_n >= 3:
+                min_fair += 0.03
             late_enough = remaining <= 180  # wait past first minute
-            if late_enough and fair >= min_fair and paid <= 0.95:
+            allow_forced = late_enough and fair >= min_fair and paid <= 0.95
+            # If forced losses are very high, only allow late/high-conviction forced trades.
+            if forced_loss_rate is not None and forced_loss_rate > 0.70 and remaining > 45:
+                allow_forced = allow_forced and fair >= 0.60
+            if allow_forced:
                 _add_a(side, fair, paid, forced=True)
                 debug["forced_learning_trade"] = True
                 debug["forced_reason"] = (
                     f"learning trade: model favored {side} fair={fair:.2f} edge={edge:+.2f} "
-                    f"conf={conf:.2f}/{req:.2f} (small size)")
+                    f"conf={conf:.2f}/{req:.2f} min_fair={min_fair:.2f} (small size)")
             else:
                 debug["forced_wait"] = (
                     f"waiting for better learning entry (rem={remaining}s fair={fair:.2f} "
-                    f"min_fair={min_fair:.2f} paid={paid:.2f})")
+                    f"min_fair={min_fair:.2f} paid={paid:.2f} forced_loss_rate={forced_loss_rate})")
     else:
         conf, conf_reason = trade_confidence(debug, learned, remaining)
         debug.update({"confidence": conf,
@@ -1297,7 +1318,7 @@ def horizon_bucket(remaining_s):
     return "final_minute"          # last 45s
 
 
-def compute_learned(profiles, verdicts=None, resolutions=None):
+def compute_learned(profiles, verdicts=None, resolutions=None, paper_trades=None):
     """Slow corrections from the profile record. Pure; unit-tested.
 
     Sigma: EMA (alpha=0.05/window) of |lock error|/sigma — the realised
@@ -1362,6 +1383,60 @@ def compute_learned(profiles, verdicts=None, resolutions=None):
         name = horizon_bucket(v.get("remaining_s"))
         _accumulate_horizon(name, float(fair), outcome_up, v.get("edge"))
 
+    # Actual paper-trade outcomes (the real loss/win record).
+    trade_stats = {"n": 0, "wins": 0, "losses": 0, "pnl_net": 0.0, "forced_n": 0, "forced_losses": 0}
+    loss_patterns = {}
+    for t in (paper_trades or []):
+        r = res.get(t.get("market_slug"))
+        if not r:
+            continue
+        ptb, settle = r
+        outcome_up = settle >= ptb - 1e-9
+        side = (t.get("side") or "").upper()
+        if side not in ("YES", "NO"):
+            continue
+        won = (side == "YES" and outcome_up) or (side == "NO" and not outcome_up)
+        trade_stats["n"] += 1
+        trade_stats["wins"] += 1 if won else 0
+        trade_stats["losses"] += 0 if won else 1
+        # approximate pnl for pattern accounting
+        paid = float(t.get("paid_price") or 0)
+        contracts = float(t.get("contracts") or 0)
+        pnl = (contracts * (1 - paid) if won else -contracts * paid) if paid > 0 else 0
+        trade_stats["pnl_net"] += pnl
+        forced = bool(t.get("forced_learning_trade"))
+        if forced:
+            trade_stats["forced_n"] += 1
+            trade_stats["forced_losses"] += 0 if won else 1
+        # learn from the ACTUAL traded side as a horizon prediction
+        fair_trade = t.get("fair_prob")
+        rem = t.get("remaining_s")
+        if rem is None:
+            # infer from window start / ts if possible
+            rem = None
+        hname = "trade_" + horizon_bucket(rem)
+        # Use trade's own fair for the traded side as directional probability.
+        if fair_trade is not None:
+            # Convert to up-fair for horizon accounting.
+            fair_up_trade = float(fair_trade) if side == "YES" else (1.0 - float(fair_trade))
+            _accumulate_horizon(hname, fair_up_trade, outcome_up, t.get("edge"))
+        if not won:
+            # record loss pattern
+            h = horizon_bucket(rem)
+            reason = "forced" if forced else "confident"
+            key = f"{reason}:{h}:{side}"
+            lp = loss_patterns.setdefault(key, {"n": 0, "pnl": 0.0, "avg_paid": 0.0, "avg_fair": 0.0})
+            lp["n"] += 1
+            lp["pnl"] += pnl
+            lp["avg_paid"] += paid
+            lp["avg_fair"] += float(t.get("fair_prob") or 0)
+    for lp in loss_patterns.values():
+        n = max(1, lp["n"])
+        lp["avg_paid"] = round(lp["avg_paid"] / n, 4)
+        lp["avg_fair"] = round(lp["avg_fair"] / n, 4)
+        lp["pnl"] = round(lp["pnl"], 4)
+    trade_stats["pnl_net"] = round(trade_stats["pnl_net"], 4)
+
     # Also learn from profile lock forecasts (covers windows with no trade).
     for p in profiles or []:
         fair = p.get("lock_fair_up")
@@ -1405,6 +1480,8 @@ def compute_learned(profiles, verdicts=None, resolutions=None):
         "fair_buckets": out_buckets,
         "horizons": out_horizons,
         "regime_stats": out_regimes,
+        "trade_stats": trade_stats,
+        "loss_patterns": loss_patterns,
         "min_samples": {"sigma": SIGMA_MIN_SAMPLES, "fair_bucket": FAIR_BUCKET_MIN_SAMPLES,
                         "confidence": CONFIDENCE_MIN_SAMPLES},
     }
@@ -1725,7 +1802,8 @@ def run_loop(max_windows=None):
                                 "theta_gross": float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT),
                                 "target_profit_usd": TARGET_PROFIT,
                                 "confidence": debug.get("confidence"), "confidence_required": debug.get("confidence_required"),
-                                "horizon": debug.get("horizon"), "market_slug": market["slug"],
+                                "horizon": debug.get("horizon"), "remaining_s": rem,
+                                "market_slug": market["slug"],
                                 "window_start": start,
                                 "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                                 "forced_learning_trade": True,
@@ -1785,7 +1863,8 @@ def run_loop(max_windows=None):
                                 _load_jsonl(LOG_DIR / "window_profiles.jsonl"),
                                 verdicts=_load_jsonl(LOG_DIR / "verdicts.jsonl"),
                                 resolutions={r["market_slug"]: (r["priceToBeat"], r["settlementPrice"])
-                                             for r in _load_jsonl(LOG_DIR / "resolutions.jsonl")})
+                                             for r in _load_jsonl(LOG_DIR / "resolutions.jsonl")},
+                                paper_trades=_load_jsonl(LOG_DIR / "paper_trades.jsonl"))
                             save_learned_state(learned)
                             print(f"PROFILE {ev_old['slug']} up={profile['outcome_up']} "
                                   f"total={profile['total_diff']:+.2f} "
