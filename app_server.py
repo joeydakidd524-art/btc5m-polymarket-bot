@@ -41,6 +41,7 @@ GATEWAY_TIMEOUT = 6      # bound app requests so a slow gateway never freezes th
 
 _cache = {"ts": 0.0, "data": None, "window": None}
 _lock = threading.Lock()
+_refreshing = threading.Lock()  # single-flight guard: at most one refresh
 _refresh_stop = threading.Event()
 
 
@@ -257,20 +258,23 @@ def data_coverage():
 
 _WHALE_CACHE = {"ts": 0.0, "data": None}
 _WHALE_CACHE_TTL = 60.0
+_WHALE_LOCK = threading.Lock()
 
 
 def whale_watch(force=False):
     """Recent spot trades (Binance public mirror) + whale flags (qty > 3x median).
     Cached briefly (60s) to avoid hammering the public mirror on every status poll."""
     now = time.time()
-    if not force and _WHALE_CACHE["ts"] and now - _WHALE_CACHE["ts"] < _WHALE_CACHE_TTL:
-        return _WHALE_CACHE["data"]
+    with _WHALE_LOCK:
+        if not force and _WHALE_CACHE["ts"] and now - _WHALE_CACHE["ts"] < _WHALE_CACHE_TTL:
+            return _WHALE_CACHE["data"]
     trades = bot.fetch_binance_trades()
     med, whales = bot.detect_whales(trades)
     data = {"n": len(trades), "median_qty": round(med, 6) if trades else None,
             "whales": whales}
-    _WHALE_CACHE["data"] = data
-    _WHALE_CACHE["ts"] = now
+    with _WHALE_LOCK:
+        _WHALE_CACHE["data"] = data
+        _WHALE_CACHE["ts"] = now
     return data
 
 
@@ -315,54 +319,94 @@ def live_snapshot():
     }
 
 
-def status_snapshot(force=False):
+def _cache_get():
     with _lock:
-        now = time.time()
-        win = bot.window_start(now)
-        cached = _cache["data"]
-        # Never serve a previous 5m window, and retry gateway errors quickly.
-        if not force and cached is not None and _cache["window"] == win:
-            err = (cached.get("live") or {}).get("error")
+        return _cache["ts"], _cache["data"], _cache["window"]
+
+
+def _cache_put(data, window):
+    with _lock:
+        _cache.update(ts=time.time(), data=data, window=window)
+
+
+def _compute_snapshot():
+    """Build a fresh snapshot (network + disk I/O). Never hold _lock here."""
+    learned_now = bot.load_learned_state()
+    data = {"server_time": int(time.time()), "bot": bot_state(),
+            "settings": {
+                "target_profit_usd": bot.TARGET_PROFIT,
+                "max_stake_per_window_usd": bot.MAX_STAKE_PER_WINDOW,
+                "min_edge": bot.MIN_EDGE,
+                "trade_remaining_s": [bot.TRADE_REMAINING_MIN,
+                                      bot.TRADE_REMAINING_MAX],
+                "cheap_yes_max_ask": bot.CHEAP_YES_MAX_ASK,
+                "max_contracts": bot.MAX_CONTRACTS,
+                "fee_rebate_keep": bot.REBATE_KEEP,
+                "min_sigma_proj_usd": bot.MIN_SIGMA_PROJ,
+                "verdict_lock_remaining_s": bot.VERDICT_LOCK_REMAINING_S,
+                "sigma_multiplier": learned_now.get("sigma_multiplier", 1.0),
+                "confidence_mode": "full_window_historical",
+                "no_time_lock": True,
+            }}
+    try:
+        data["live"] = live_snapshot()
+    except Exception as e:  # gateway hiccup: app still shows P&L/bot state
+        data["live"] = {"error": f"{type(e).__name__}: {e}"}
+    data["paper"] = paper_summary()
+    data["verdicts"] = verdict_summary()
+    data["calibration"] = calibration_summary()
+    data["learning"] = learning_summary()
+    data["data_coverage"] = data_coverage()
+    data["whales"] = whale_watch()
+    data["deployment"] = bot.deployment_status()
+    cur = data.get("live") or {}
+    slug = cur.get("market_slug")
+    recent = data["verdicts"]["recent"]
+    data["live"]["verdict"] = next(
+        (v for v in recent if v["market_slug"] == slug), None) \
+        if isinstance(cur, dict) else None
+    data["age_s"] = round(time.time() - data["server_time"], 2)
+    return data
+
+
+def status_snapshot(force=False):
+    now = time.time()
+    win = bot.window_start(now)
+    ts, cached, cached_win = _cache_get()
+    # Never serve a previous 5m window, and retry gateway errors quickly.
+    if not force and cached is not None and cached_win == win:
+        err = (cached.get("live") or {}).get("error")
+        ttl = 0.5 if err else CACHE_SECONDS
+        if now - ts < ttl:
+            return cached
+
+    # Single-flight refresh: don't pile up concurrent gateway fetches.
+    got = _refreshing.acquire(blocking=False)
+    if not got:
+        # Another refresh is in flight; serve stale cache if available.
+        if cached is not None:
+            return cached
+        # No cache yet: wait for the in-flight refresh to finish.
+        _refreshing.acquire()
+        _refreshing.release()
+        _, cached, _ = _cache_get()
+        return cached if cached is not None else _compute_snapshot()
+
+    try:
+        # Re-check cache (another thread may have refreshed while we waited).
+        ts2, cached2, win2 = _cache_get()
+        now2 = time.time()
+        win_now = bot.window_start(now2)
+        if not force and cached2 is not None and win2 == win_now:
+            err = (cached2.get("live") or {}).get("error")
             ttl = 0.5 if err else CACHE_SECONDS
-            if now - _cache["ts"] < ttl:
-                return cached
-        learned_now = bot.load_learned_state()
-        data = {"server_time": int(time.time()), "bot": bot_state(),
-                "settings": {
-                    "target_profit_usd": bot.TARGET_PROFIT,
-                    "max_stake_per_window_usd": bot.MAX_STAKE_PER_WINDOW,
-                    "min_edge": bot.MIN_EDGE,
-                    "trade_remaining_s": [bot.TRADE_REMAINING_MIN,
-                                          bot.TRADE_REMAINING_MAX],
-                    "cheap_yes_max_ask": bot.CHEAP_YES_MAX_ASK,
-                    "max_contracts": bot.MAX_CONTRACTS,
-                    "fee_rebate_keep": bot.REBATE_KEEP,
-                    "min_sigma_proj_usd": bot.MIN_SIGMA_PROJ,
-                    "verdict_lock_remaining_s": bot.VERDICT_LOCK_REMAINING_S,
-                    "sigma_multiplier": learned_now.get("sigma_multiplier", 1.0),
-                    "confidence_mode": "full_window_historical",
-                    "no_time_lock": True,
-                }}
-        try:
-            data["live"] = live_snapshot()
-        except Exception as e:  # gateway hiccup: app still shows P&L/bot state
-            data["live"] = {"error": f"{type(e).__name__}: {e}"}
-        data["paper"] = paper_summary()
-        data["verdicts"] = verdict_summary()
-        data["calibration"] = calibration_summary()
-        data["learning"] = learning_summary()
-        data["data_coverage"] = data_coverage()
-        data["whales"] = whale_watch()
-        data["deployment"] = bot.deployment_status()
-        cur = data.get("live") or {}
-        slug = cur.get("market_slug")
-        recent = data["verdicts"]["recent"]
-        data["live"]["verdict"] = next(
-            (v for v in recent if v["market_slug"] == slug), None) \
-            if isinstance(cur, dict) else None
-        data["age_s"] = round(time.time() - data["server_time"], 2)
-        _cache.update(ts=time.time(), data=data, window=bot.window_start())
+            if now2 - ts2 < ttl:
+                return cached2
+        data = _compute_snapshot()
+        _cache_put(data, bot.window_start())
         return data
+    finally:
+        _refreshing.release()
 
 
 def background_refresh(stop_event=None):
@@ -484,7 +528,8 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception as e:
             return self._json({"error": f"{type(e).__name__}: {e}"}, 500)
         # refresh cached bot state on next status call
-        _cache.update(ts=0.0, data=None)
+        with _lock:
+            _cache.update(ts=0.0, data=None, window=None)
         return self._json(out)
 
 
