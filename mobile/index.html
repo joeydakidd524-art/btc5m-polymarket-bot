@@ -421,13 +421,14 @@ function render(d){
     $("askYes").textContent = fmt2(live.ask_yes);
 
     const sb = $("signalBox");
+    const remNow = live.remaining_s ?? (live.window_end ? Math.max(0, Math.round(live.window_end - nowServer())) : 999);
     if (live.signals && live.signals.length){
       const s = live.signals[0];
       sb.className = "signal buy";
       sb.innerHTML = `<b>Paper signal:</b> buy ${s.side} @ ${fmt2(s.paid_price)} · fair ${(s.fair_prob*100).toFixed(0)}% · edge ${s.edge>=0?"+":"−"}${fmt2(Math.abs(s.edge*100))}¢ · ${fmt2(s.contracts)} contracts (${fmt$(s.gross_stake)} stake) — strategy ${s.strategy.replace(/_/g," ")}.`;
     } else {
       sb.className = "signal wait";
-      sb.textContent = rem > 130
+      sb.textContent = remNow > 130
         ? "No signal — strategy A trades only in the last 130s, and only with ≥8¢ edge after fees."
         : "No signal this poll — no side clears the edge + fee bar right now.";
     }
