@@ -104,6 +104,26 @@ The app fires a phone notification (native Android notification in the APK,
 browser notification in the PWA) and vibration on each new verdict —
 allow notifications when the app asks.
 
+## Self-correction (steady record, slow learning)
+
+Every resolved window appends one behaviour profile to
+`logs/window_profiles.jsonl` (segment averages/diffs of the exact ticks,
+ranges per minute, 1s vol, direction flips, time above priceToBeat,
+excursions, the eventual winner's ask at 130/90/65/35/15s remaining from
+live bid/ask snapshots, and the lock-time forecast error). From that record
+`logs/learned.json` recomputes two corrections — deliberately slow and
+sample-gated so the bot cannot overthink noise:
+
+- **Sigma multiplier** — EMA (5%/window) of |lock error|/sigma, clamped
+  [0.7, 1.8], inactive (×1.0) below 30 samples.
+- **Fair-probability buckets** — empirical UP rate per 0.1 fair bucket,
+  shrunk toward the model; applied only at ≥50 samples per bucket.
+
+Stake caps, the $1 target, and the 8¢ edge floor never change automatically.
+The app's **Market learning** card shows profile count, correction state,
+volatility regimes, final-minute continuation rate, winner-ask lag, and
+bucket calibration. `python3 btc5m_bot.py --report` prints the same summary.
+
 ## Mobile app (PWA)
 
 ```bash

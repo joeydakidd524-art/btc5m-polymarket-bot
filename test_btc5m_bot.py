@@ -178,5 +178,81 @@ class TestVerdict(unittest.TestCase):
         self.assertIn("8c edge", v["reason"])
 
 
+class TestLearning(unittest.TestCase):
+    def _window(self, start, settle_tick=115.0):
+        # Ticks: pre 100, window minutes ramp 100->settle_tick; closes = trailing60 means.
+        ticks = {}
+        for t in range(start - 240, start + 300):
+            if t < start:
+                ticks[t] = 100.0
+            else:
+                ticks[t] = 100.0 + (settle_tick - 100.0) * ((t - start) / 299.0)
+        candles = [{"timestamp": t,
+                    "close": f"{sum(ticks[t-59+i] for i in range(60))/60.0:.6f}"}
+                   for t in range(start - 180, start + 300)]
+        return ticks, candles
+
+    def test_build_profile_features(self):
+        start = 1_700_000_100 - (1_700_000_100 % 300)
+        ticks, candles = self._window(start, settle_tick=115.0)
+        settle = sum(ticks[t] for t in range(start + 240, start + 300)) / 60.0
+        snaps = [{"remaining_s": 35, "bid": 0.70, "ask": 0.72},
+                 {"remaining_s": 130, "bid": 0.55, "ask": 0.57}]
+        verdict = {"fair_up": 0.9, "diff_vs_series": 12.0,
+                   "projected_settlement_corrected": settle + 5.0,
+                   "sigma_used": 10.0, "action": "BUY_UP"}
+        p = b.build_profile("slug-x", start, 100.0, settle, candles, snaps, verdict)
+        self.assertTrue(p["outcome_up"])
+        self.assertEqual(len(p["seg_avgs"]), 6)
+        self.assertAlmostEqual(p["seg_avgs"][0], 100.0, places=1)
+        self.assertAlmostEqual(p["seg_avgs"][5], settle, delta=0.5)
+        self.assertAlmostEqual(p["lock_error"], 5.0, places=2)
+        self.assertAlmostEqual(p["winner_ask_at"]["130"]["ask"], 0.57)
+        self.assertGreater(p["time_above_ptb_frac"], 0.9)
+
+    def test_compute_learned_sigma_gated_and_clamped(self):
+        few = [{"lock_error": 20.0, "lock_sigma": 10.0,
+                "lock_fair_up": 0.9, "outcome_up": True}] * 10
+        st = b.compute_learned(few)
+        self.assertEqual(st["sigma_multiplier"], 1.0)  # below 30 samples: inactive
+        many = [{"lock_error": 20.0, "lock_sigma": 10.0,
+                 "lock_fair_up": 0.9, "outcome_up": i % 5 != 0} for i in range(60)]
+        st = b.compute_learned(many)
+        self.assertEqual(st["sigma_samples"], 60)
+        self.assertEqual(st["sigma_multiplier"], 1.8)  # ratio 2.0 EMA -> clamped
+        bk = st["fair_buckets"]["9"]
+        self.assertEqual(bk["n"], 60)
+        self.assertAlmostEqual(bk["empirical_up_raw"], 0.8)
+
+    def test_apply_learned_fair_gating_and_blend(self):
+        small = {"fair_buckets": {"9": {"n": 10, "empirical_up": 0.6}}}
+        fair, n, applied = b.apply_learned_fair(0.95, small)
+        self.assertFalse(applied); self.assertAlmostEqual(fair, 0.95)
+        big = {"fair_buckets": {"9": {"n": 100, "empirical_up": 0.6}}}
+        fair, n, applied = b.apply_learned_fair(0.95, big)
+        self.assertTrue(applied)
+        self.assertAlmostEqual(fair, (1 - 100/150) * 0.95 + (100/150) * 0.6, places=6)
+
+    def test_evaluate_sigma_multiplier_widens(self):
+        start = 1_700_000_100 - (1_700_000_100 % 300)
+        # Volatile ticks so raw sigma clears the $10 floor and the
+        # multiplier is observable.
+        ticks = {}
+        for t in range(start - 240, start + 300):
+            base = 100.0 if t < start else 115.0
+            ticks[t] = base + (((t * 104729) % 9) - 4) * 4.0
+        candles = [{"timestamp": t,
+                    "close": f"{sum(ticks[t-59+i] for i in range(60))/60.0:.6f}"}
+                   for t in range(start - 180, start + 300)]
+        market = {"feeCoefficient": 0.0695,
+                  "assetPriceTerms": {"priceToBeat": {"value": "100.0"}}}
+        now = start + 270
+        _, d1 = b.evaluate_window(start, market, 0.80, 0.82, candles, now)
+        _, d3 = b.evaluate_window(start, market, 0.80, 0.82, candles, now,
+                                  learned={"sigma_multiplier": 3.0})
+        self.assertEqual(d3["sigma_multiplier"], 1.8)  # clamped even if file says 3
+        self.assertLess(d3["z"], d1["z"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

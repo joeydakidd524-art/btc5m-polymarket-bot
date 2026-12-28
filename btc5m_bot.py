@@ -99,21 +99,22 @@ def slugs_for(start):
     return f"btc-updown-5m-{s}", f"cpc-btc-updown-5m-{s}"
 
 
-def fetch_market(start):
+def fetch_market(start, timeout=20):
     event_slug, _ = slugs_for(start)
-    d = http_get_json(f"{GATEWAY}/events/slug/{event_slug}")
+    d = http_get_json(f"{GATEWAY}/events/slug/{event_slug}", timeout=timeout)
     ev = d.get("event") or {}
     markets = ev.get("markets") or []
     return markets[0] if markets else None
 
 
-def fetch_bbo(market_slug):
-    d = http_get_json(f"{GATEWAY}/markets/{urllib.parse.quote(market_slug)}/bbo")
+def fetch_bbo(market_slug, timeout=20):
+    d = http_get_json(f"{GATEWAY}/markets/{urllib.parse.quote(market_slug)}/bbo",
+                      timeout=timeout)
     md = d.get("marketData") or {}
     return _px(md.get("bestBid")), _px(md.get("bestAsk"))
 
 
-def get_bid_ask(market):
+def get_bid_ask(market, timeout=20):
     """Best bid/ask for a market dict.
 
     Prefer the dedicated GET /v1/markets/{slug}/bbo quote (live; can serve
@@ -125,7 +126,7 @@ def get_bid_ask(market):
     cached 404s for the first minute or so of a newly listed window).
     """
     try:
-        bid, ask = fetch_bbo(market["slug"])
+        bid, ask = fetch_bbo(market["slug"], timeout=timeout)
         if bid is not None or ask is not None:
             return bid, ask
     except Exception:
@@ -133,11 +134,11 @@ def get_bid_ask(market):
     return _px(market.get("bestBidQuote")), _px(market.get("bestAskQuote"))
 
 
-def fetch_brti_candles(frm, to):
+def fetch_brti_candles(frm, to, timeout=20):
     q = urllib.parse.urlencode(
         {"assets": "crypto:btc", "from": int(frm), "to": int(to),
          "bucket": "ASSET_PRICE_BUCKET_1S"})
-    d = http_get_json(f"{GATEWAY}/asset-prices/history?{q}")
+    d = http_get_json(f"{GATEWAY}/asset-prices/history?{q}", timeout=timeout)
     series = d.get("series") or []
     if not series:
         return []
@@ -340,8 +341,13 @@ def _load_jsonl(path):
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
 
 
-def evaluate_window(start, market, bid, ask, candles, now):
-    """Pure-ish decision for one poll. Returns (signals, debug_dict)."""
+def evaluate_window(start, market, bid, ask, candles, now, learned=None):
+    """Pure-ish decision for one poll. Returns (signals, debug_dict).
+
+    learned: optional self-correction state (logs/learned.json) — a slow
+    sigma multiplier and sample-gated fair-probability bucket corrections.
+    Defaults (None) reproduce the uncorrected model exactly.
+    """
     apt = market.get("assetPriceTerms") or {}
     ptb = _px(apt.get("priceToBeat"))
     theta = float(market.get("feeCoefficient") or 0.0695)
@@ -356,11 +362,16 @@ def evaluate_window(start, market, bid, ask, candles, now):
         return signals, debug
     debug.update(proj)
     min_abs_diff = max(1.0, MIN_ABS_DIFF_FRAC * ptb)
-    sigma = max(proj["sigma_projected_raw"], MIN_SIGMA_PROJ)
+    learned = learned or {}
+    sigma_mult = min(1.8, max(0.7, float(learned.get("sigma_multiplier") or 1.0)))
+    sigma = max(proj["sigma_projected_raw"] * sigma_mult, MIN_SIGMA_PROJ)
     diff = proj["diff_vs_series_pre"]
     z = diff / sigma if sigma > 0 else 0.0
-    fair_up = norm_cdf(z)
-    debug.update({"sigma_used": sigma, "z": z, "fair_up": fair_up,
+    fair_up_raw = norm_cdf(z)
+    fair_up, fair_bucket_n, fair_applied = apply_learned_fair(fair_up_raw, learned)
+    debug.update({"sigma_used": sigma, "sigma_multiplier": sigma_mult,
+                  "z": z, "fair_up": fair_up, "fair_up_raw": fair_up_raw,
+                  "fair_bucket_n": fair_bucket_n, "fair_corrected": fair_applied,
                   "min_abs_diff": min_abs_diff,
                   "projected_settlement_corrected": ptb + diff,
                   "diff_vs_published_ptb": proj["projected_settlement"] - ptb})
@@ -420,6 +431,8 @@ def window_verdict(signals, debug, a_trade, market_slug, now):
         "diff_vs_series": debug.get("diff_vs_series_pre"),
         "fair_up": debug.get("fair_up"),
         "bid_yes": debug.get("bid_yes"), "ask_yes": debug.get("ask_yes"),
+        "sigma_used": debug.get("sigma_used"), "z": debug.get("z"),
+        "sigma_multiplier": debug.get("sigma_multiplier"),
     }
     src = a_trade
     source = "A_paper_trade_this_window"
@@ -496,6 +509,181 @@ def settle_paper_trades(trades, resolutions):
     return out
 
 
+# ---- self-correction: window profiles + slow, sample-gated learning ----
+# Steady record first, corrections second. Nothing here changes stake caps,
+# the $1 target, or the edge floor automatically — only (a) a sigma
+# multiplier learned from realised lock-time errors (EMA, clamped
+# [0.7, 1.8], inactive below 30 samples) and (b) fair-probability bucket
+# corrections (inactive below 50 samples per bucket, shrunk toward the
+# model). One new profile per resolved window; the record compounds.
+
+SIGMA_MIN_SAMPLES = 30
+FAIR_BUCKET_MIN_SAMPLES = 50
+EMA_ALPHA = 0.05
+
+
+def clamp(x, lo, hi):
+    return min(hi, max(lo, x))
+
+
+def apply_learned_fair(fair_up, learned):
+    """Blend fair_up toward the bucket's empirical UP rate when that bucket
+    has >= FAIR_BUCKET_MIN_SAMPLES observations. Returns
+    (fair, bucket_n, applied). Pure; uncorrected when learned is empty."""
+    learned = learned or {}
+    buckets = learned.get("fair_buckets") or {}
+    key = str(min(9, max(0, int(fair_up * 10))))
+    b = buckets.get(key)
+    if not b or (b.get("n") or 0) < FAIR_BUCKET_MIN_SAMPLES:
+        return fair_up, (b or {}).get("n", 0), False
+    n = b["n"]
+    w = n / (n + FAIR_BUCKET_MIN_SAMPLES)
+    return (1 - w) * fair_up + w * float(b["empirical_up"]), n, True
+
+
+def build_profile(market_slug, start, ptb, settle, candles, snaps, verdict):
+    """One behaviour profile per resolved 5m window, from exact ticks.
+
+    Corrected ticks align reconstruction to the published priceToBeat, so
+    segment averages/ranges are in true BRTI dollars. Pure; unit-tested.
+    """
+    ticks = reconstruct_ticks(candles)
+    recon = ticks is not None
+    if not recon:
+        ticks = {int(c["timestamp"]): float(c["close"]) for c in candles}
+    end = start + 300
+    pre_ticks = [ticks[t] for t in range(start - 60, start) if t in ticks]
+    offset = (sum(pre_ticks) / len(pre_ticks) - ptb) if len(pre_ticks) >= 30 else 0.0
+    corr = {t: v - offset for t, v in ticks.items()}
+
+    def seg(a, b):
+        vals = [corr[t] for t in range(a, b) if t in corr]
+        return (round(sum(vals) / len(vals), 2) if len(vals) >= 50 else None), vals
+
+    seg_avgs, seg_vals = [], []
+    bounds = [(start - 60, start)] + [(start + i * 60, start + (i + 1) * 60)
+                                       for i in range(5)]
+    for a, b in bounds:
+        avg, vals = seg(a, b)
+        seg_avgs.append(avg); seg_vals.append(vals)
+    seg_diffs = [None if seg_avgs[i] is None or seg_avgs[i + 1] is None
+                 else round(seg_avgs[i + 1] - seg_avgs[i], 2)
+                 for i in range(5)]
+
+    def rng(vals):
+        return round(max(vals) - min(vals), 2) if len(vals) >= 10 else None
+
+    win_ticks = [corr[t] for t in range(start, end) if t in corr]
+    diffs1 = [corr[t + 1] - corr[t] for t in range(start - 60, end - 1)
+              if t in corr and t + 1 in corr]
+    vol_1s = round(statistics.pstdev(diffs1), 4) if len(diffs1) >= 60 else None
+    sampled = [corr[t] for t in range(start, end, 5) if t in corr]
+    signs = [1 if b > a else -1 for a, b in zip(sampled, sampled[1:]) if b != a]
+    flips = sum(1 for a, b in zip(signs, signs[1:]) if a != b)
+    outcome_up = settle >= ptb - 1e-9
+
+    winner_ask_at = {}
+    for target in (130, 90, 65, 35, 15):
+        cand = [s for s in (snaps or []) if s.get("remaining_s") is not None]
+        if not cand:
+            continue
+        s = min(cand, key=lambda x: abs(x["remaining_s"] - target))
+        if abs(s["remaining_s"] - target) > 20:
+            continue
+        if outcome_up:
+            w = s.get("ask")
+        else:
+            w = 1.0 - s["bid"] if s.get("bid") is not None else None
+        winner_ask_at[str(target)] = {
+            "ask": round(w, 4) if w is not None else None,
+            "at_remaining_s": s["remaining_s"]}
+
+    verdict = verdict or {}
+    proj_lock = verdict.get("projected_settlement_corrected")
+    sigma_lock = verdict.get("sigma_used")
+    return {
+        "market_slug": market_slug, "window_start": start,
+        "priceToBeat": ptb, "settlementPrice": settle,
+        "outcome_up": bool(outcome_up), "total_diff": round(settle - ptb, 2),
+        "recon_used": recon, "offset_vs_published": round(offset, 2),
+        "seg_avgs": seg_avgs, "seg_diffs": seg_diffs,
+        "range_pre": rng(seg_vals[0]), "range_mid": rng(
+            [v for vals in seg_vals[1:5] for v in vals]),
+        "range_final": rng(seg_vals[5]),
+        "vol_1s": vol_1s, "flips_5s": flips,
+        "time_above_ptb_frac": round(
+            sum(1 for v in win_ticks if v >= ptb) / len(win_ticks), 4)
+        if win_ticks else None,
+        "max_excursion_up": round(max(win_ticks) - ptb, 2) if win_ticks else None,
+        "max_excursion_down": round(ptb - min(win_ticks), 2) if win_ticks else None,
+        "winner_ask_at": winner_ask_at, "snap_n": len(snaps or []),
+        "lock_fair_up": verdict.get("fair_up"),
+        "lock_diff": verdict.get("diff_vs_series"),
+        "lock_proj_corrected": proj_lock, "lock_sigma": sigma_lock,
+        "lock_error": round(proj_lock - settle, 2)
+        if proj_lock is not None and settle is not None else None,
+        "verdict_action": verdict.get("action"),
+    }
+
+
+def compute_learned(profiles):
+    """Slow corrections from the profile record. Pure; unit-tested.
+
+    Sigma: EMA (alpha=0.05/window) of |lock error|/sigma — the realised
+    z-error. Model was overconfident -> ratio >1 -> multiplier >1 widens
+    sigma. Inactive (1.0) below SIGMA_MIN_SAMPLES, clamped [0.7, 1.8].
+    Fair buckets: empirical UP rate per 0.1 fair bucket, shrunk toward the
+    bucket's average model fair with 4 pseudo-observations.
+    """
+    ema, n_sig = 1.0, 0
+    buckets = {}
+    for p in profiles or []:
+        err, sig = p.get("lock_error"), p.get("lock_sigma")
+        if err is not None and sig:
+            ema = (1 - EMA_ALPHA) * ema + EMA_ALPHA * abs(err / sig)
+            n_sig += 1
+        fair = p.get("lock_fair_up")
+        if fair is not None and p.get("outcome_up") is not None:
+            k = str(min(9, max(0, int(fair * 10))))
+            b = buckets.setdefault(k, {"n": 0, "ups": 0, "fair_sum": 0.0})
+            b["n"] += 1; b["ups"] += 1 if p["outcome_up"] else 0
+            b["fair_sum"] += fair
+    out_buckets = {}
+    for k, b in buckets.items():
+        avg_fair = b["fair_sum"] / b["n"]
+        out_buckets[k] = {
+            "n": b["n"], "avg_fair": round(avg_fair, 4),
+            "empirical_up_raw": round(b["ups"] / b["n"], 4),
+            "empirical_up": round((b["ups"] + 4 * avg_fair) / (b["n"] + 4), 4)}
+    return {
+        "profiles_windows": len(profiles or []),
+        "sigma_samples": n_sig,
+        "sigma_ratio_ema": round(ema, 4),
+        "sigma_multiplier": round(clamp(ema, 0.7, 1.8), 4)
+        if n_sig >= SIGMA_MIN_SAMPLES else 1.0,
+        "fair_buckets": out_buckets,
+        "min_samples": {"sigma": SIGMA_MIN_SAMPLES, "fair_bucket": FAIR_BUCKET_MIN_SAMPLES},
+    }
+
+
+def load_learned_state():
+    """Persisted correction state (logs/learned.json); safe defaults."""
+    try:
+        d = json.loads((LOG_DIR / "learned.json").read_text())
+        if isinstance(d, dict):
+            return d
+    except Exception:
+        pass
+    return {"sigma_multiplier": 1.0, "fair_buckets": {}}
+
+
+def save_learned_state(state):
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = LOG_DIR / "learned.json.tmp"
+    tmp.write_text(json.dumps(state, indent=1))
+    tmp.replace(LOG_DIR / "learned.json")
+
+
 def report():
     trades = _load_jsonl(LOG_DIR / "paper_trades.jsonl")
     settled = _load_jsonl(LOG_DIR / "resolutions.jsonl")
@@ -511,6 +699,20 @@ def report():
               f"gross-fee P&L ${sum(t['pnl_gross_fee'] for t in rows):+.2f}")
     if not done:
         print("No resolved paper trades yet — run the bot (dry) across windows first.")
+    # Self-correction evidence (steady record, slow gated corrections)
+    learned = load_learned_state()
+    profiles = _load_jsonl(LOG_DIR / "window_profiles.jsonl")
+    cal = _load_jsonl(LOG_DIR / "calibration.jsonl")
+    recon_cal = [c for c in cal if abs(c.get("err_diff", 99)) < 1.0]
+    print(f"learning: {len(profiles)} window profiles · "
+          f"sigma x{learned.get('sigma_multiplier', 1.0)} "
+          f"(samples={learned.get('sigma_samples', 0)}, "
+          f"EMA ratio={learned.get('sigma_ratio_ema', '—')}) · "
+          f"recon calibration exact on {len(recon_cal)}/{len(cal)} windows")
+    for k in sorted((learned.get("fair_buckets") or {}).keys()):
+        b = learned["fair_buckets"][k]
+        print(f"  fair bucket {int(k)*10}-{int(k)*10+10}%: n={b['n']} "
+              f"model {b['avg_fair']*100:.0f}% -> empirical UP {b['empirical_up']*100:.0f}%")
 
 
 def run_once():
@@ -526,7 +728,8 @@ def run_once():
           f"status={market.get('status')}  market={market_slug}")
     bid, ask = get_bid_ask(market)
     candles = fetch_brti_candles(start - 180, now)
-    signals, debug = evaluate_window(start, market, bid, ask, candles, now)
+    signals, debug = evaluate_window(start, market, bid, ask, candles, now,
+                                     learned=load_learned_state())
     print(json.dumps(debug, indent=2, default=str))
     print(f"signals this poll: {signals or 'none'}")
     return signals, debug
@@ -539,6 +742,10 @@ def run_loop(max_windows=None):
     a_trades = {t["market_slug"]: t for t in _load_jsonl(LOG_DIR / "paper_trades.jsonl")
                 if t.get("strategy") == "A_projection"}
     verdicts_done = {v["market_slug"] for v in _load_jsonl(LOG_DIR / "verdicts.jsonl")}
+    learned = load_learned_state()
+    print(f"learned state: sigma x{learned.get('sigma_multiplier', 1.0)} "
+          f"from {learned.get('profiles_windows', 0)} profiled windows", flush=True)
+    snaps_by_window = {}
     windows_done = 0
     cur_start = None
     print("BTC 5m paper bot running DRY (no live orders will be sent). "
@@ -550,6 +757,10 @@ def run_loop(max_windows=None):
         start = window_start()
         if cur_start != start:
             cur_start = start
+            # Keep only current + previous window snapshots (bounded memory);
+            # the previous window's get resolved/profiled in the new window.
+            snaps_by_window = {k: v for k, v in snaps_by_window.items()
+                               if k >= start - 300}
             windows_done += 1
             if max_windows and windows_done > max_windows:
                 return
@@ -559,7 +770,15 @@ def run_loop(max_windows=None):
                 now = int(time.time())
                 bid, ask = get_bid_ask(market)
                 candles = fetch_brti_candles(start - 180, now)
-                signals, debug = evaluate_window(start, market, bid, ask, candles, now)
+                signals, debug = evaluate_window(start, market, bid, ask, candles, now,
+                                                 learned=learned)
+                if debug.get("fair_up") is not None:
+                    snaps_by_window.setdefault(start, []).append(
+                        {"window_start": start, "ts": now,
+                         "remaining_s": debug.get("remaining_s"),
+                         "bid": bid, "ask": ask,
+                         "fair_up": debug.get("fair_up"),
+                         "diff": debug.get("diff_vs_series_pre")})
                 for sig in signals:
                     key = (sig["strategy"], market["slug"])
                     if key in seen:
@@ -601,8 +820,8 @@ def run_loop(max_windows=None):
                         _append_jsonl(LOG_DIR / "resolutions.jsonl",
                                       {"market_slug": ev_old["slug"],
                                        "priceToBeat": ptb, "settlementPrice": settle})
-                        # Calibration: how exact is the BRTI candle series vs
-                        # the published stamps? err_diff drives sigma honesty.
+                        # Calibration + behaviour profile + slow self-correction.
+                        # Best-effort: the resolution above is already saved.
                         try:
                             cs = fetch_brti_candles(old - 180, old + 300)
                             by = reconstruct_ticks(cs) or \
@@ -620,8 +839,22 @@ def run_loop(max_windows=None):
                                     "err_diff": round((set_s - ptb_s) - (settle - ptb), 2),
                                     "err_ptb": round(ptb_s - ptb, 2),
                                     "err_settle": round(set_s - settle, 2)})
+                            verdict_row = next(
+                                (v for v in _load_jsonl(LOG_DIR / "verdicts.jsonl")
+                                 if v["market_slug"] == ev_old["slug"]), None)
+                            snaps_old = snaps_by_window.get(old, [])
+                            profile = build_profile(ev_old["slug"], old, ptb, settle,
+                                                    cs, snaps_old, verdict_row)
+                            _append_jsonl(LOG_DIR / "window_profiles.jsonl", profile)
+                            learned = compute_learned(
+                                _load_jsonl(LOG_DIR / "window_profiles.jsonl"))
+                            save_learned_state(learned)
+                            print(f"PROFILE {ev_old['slug']} up={profile['outcome_up']} "
+                                  f"total={profile['total_diff']:+.2f} "
+                                  f"learned sigma x{learned['sigma_multiplier']} "
+                                  f"(n={learned['profiles_windows']})", flush=True)
                         except Exception:
-                            pass  # calibration is best-effort; resolution already saved
+                            pass  # profile/calibration best-effort; resolution saved
         except Exception as e:  # keep the paper loop alive; never retry orders here
             print(f"poll error (continuing): {type(e).__name__}: {e}", file=sys.stderr)
         # Poll faster inside the trade/verdict zone (BBO can lag; 2s > 5s there)

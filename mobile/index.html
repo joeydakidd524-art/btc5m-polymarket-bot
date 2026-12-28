@@ -134,6 +134,11 @@
   <div id="verdictList"><p class="note">No locked signals yet — the first verdict appears at 0:35 remaining in a window while the bot runs.</p></div>
 </section>
 
+<section class="card" aria-label="Market learning">
+  <h2>Market learning — evidence, not guesses</h2>
+  <div id="learnList"><p class="note">Profiles build one per resolved window while the bot runs. The self-correction is deliberately slow: sigma correction activates only after 30 lock samples, fair-probability buckets after 50 — no overreacting to noise.</p></div>
+</section>
+
 <section class="card" aria-label="Paper bot control">
   <h2>Paper bot</h2>
   <div class="btns">
@@ -173,7 +178,10 @@ const API_BASE = location.protocol === "file:" ? "http://127.0.0.1:8765" : "";
 const fmt$ = (v, d=2) => v == null ? "—" : "$" + Number(v).toLocaleString(undefined,{minimumFractionDigits:d, maximumFractionDigits:d});
 const fmt2 = v => v == null ? "—" : Number(v).toFixed(2);
 let lastLive = null, lastRemaining = 999, stopArmed = false, stopTimer = null;
-let notifiedSlug = null;
+let notifiedSlug = null, lastServerTime = 0, serverOffset = 0;
+let clockStart = 0, clockEnd = 0;
+let lastHiddenAt = 0, lastPollAt = 0, lastRefreshAt = 0, inflight = null;
+let stream = null, streamConnected = false, lastStreamTry = 0;
 
 function drawChart(live){
   const cv = $("chart"); if (!cv) return;
@@ -322,6 +330,32 @@ function renderVerdict(live){
   grid.innerHTML = cells.map(c => `<div class="vcell"><div class="k">${c[0]}</div><div class="v">${c[1]}</div></div>`).join("");
 }
 
+function nowServer(){ return Date.now()/1000 + serverOffset; }
+function setClockWindow(start, end){
+  if (start && end){ clockStart = start; clockEnd = end; }
+  else if (!clockEnd || nowServer() >= clockEnd){
+    clockStart = Math.floor(nowServer()/300)*300; clockEnd = clockStart + 300;
+  }
+}
+function tickClock(){
+  if (!clockEnd) return;
+  const now = nowServer();
+  if (now >= clockEnd){
+    $("countdown").textContent = "00:00";
+    $("progress").style.width = "100%";
+    $("windowStatus").textContent = "new window…";
+    $("chart").style.opacity = ".3";
+    if (Date.now() - lastRefreshAt > 700) refresh(true, "rollover");
+    return;
+  }
+  const rem = Math.max(0, Math.round(clockEnd - now));
+  if (rem !== lastRemaining){
+    lastRemaining = rem;
+    $("countdown").textContent = String(Math.floor(rem/60)).padStart(2,"0") + ":" + String(rem%60).padStart(2,"0");
+    $("progress").style.width = (100 - rem/3) + "%";
+  }
+}
+
 function render(d){
   const live = d.live || {}, bot = d.bot || {}, paper = d.paper || {};
   $("botPill").textContent = bot.running ? "● BOT RUNNING" : "○ BOT OFF";
@@ -329,15 +363,28 @@ function render(d){
   $("startBtn").disabled = !!bot.running;
   $("stopBtn").disabled = !bot.running && !bot.stopped_by_kill_switch;
 
-  if (live.error){ $("windowStatus").textContent = "live data error"; $("diffNote").textContent = live.error; }
+  if (d.server_time){
+    serverOffset = d.server_time - Date.now()/1000;
+    if (d.server_time > lastServerTime) lastServerTime = d.server_time;
+  }
+  setClockWindow(live.window_start, live.window_end);
+  tickClock();
+
+  if (live.error){
+    $("diffNote").textContent = live.error;
+    $("chart").style.opacity = ".4";
+    const sb = $("signalBox");
+    sb.className = "signal wait";
+    sb.textContent = "Reconnecting to live BRTI… the app refreshes automatically.";
+  }
   else {
     lastLive = live;
-    const rem = Math.max(0, live.remaining_s || 0); lastRemaining = rem;
-    $("countdown").textContent = String(Math.floor(rem/60)).padStart(2,"0") + ":" + String(rem%60).padStart(2,"0");
-    $("progress").style.width = (100 - rem/3) + "%";
+    const expired = live.window_end && nowServer() >= live.window_end;
+    $("chart").style.opacity = expired ? ".3" : "1";
     const t = ts => new Date(ts*1000).toISOString().slice(11,16) + " UTC";
     $("windowTimes").textContent = t(live.window_start) + " – " + t(live.window_end);
-    $("windowStatus").textContent = (live.status||"").replace("MARKET_STATUS_","");
+    $("windowStatus").textContent = expired
+      ? "new window…" : (live.status||"").replace("MARKET_STATUS_","");
 
     renderVerdict(live);
 
@@ -414,6 +461,8 @@ function render(d){
       <span class="r ${pnl>=0?"up":"down"}"><b>${pnl>=0?"+":"−"}${fmt$(Math.abs(pnl)).slice(1)}</b><span class="s mut" style="display:block;font-size:11px">${(t.strategy||"").startsWith("A")?"A":"B"} · stake ${fmt$(t.contracts*t.paid_price)}</span></span></div>`;
   }).join("");
 
+  renderLearning(d);
+
   const s = d.settings || {};
   const rows = [
     ["Profit target per win", fmt$(s.target_profit_usd)],
@@ -425,16 +474,79 @@ function render(d){
     ["Strategy B cheap YES", s.cheap_yes_max_ask ? "ask ≤ " + fmt2(s.cheap_yes_max_ask) : "—"],
     ["Max contracts / trade", s.max_contracts ?? "—"],
     ["Fee rebate kept", s.fee_rebate_keep != null ? (s.fee_rebate_keep*100) + "% (promo)" : "—"],
+    ["Learned sigma ×", s.sigma_multiplier ? "×" + Number(s.sigma_multiplier).toFixed(2) : "×1.00 (learning)"],
   ];
   $("settingsTable").querySelector("tbody").innerHTML =
     rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join("");
 }
 
-async function refresh(){
-  try {
-    const r = await fetch(API_BASE + "/api/status", {cache:"no-store"});
-    render(await r.json());
-  } catch(e){ $("diffNote").textContent = "Bot server unreachable — in Termux run: cd ~/projects/btc5m-polymarket-bot && python3 app_server.py"; }
+function renderLearning(d){
+  const el = $("learnList"); if (!el) return;
+  const L = d.learning || {}, st = L.state || {}, pr = L.profiles || {}, cal = L.calibration || {};
+  const rows = [];
+  const row = (nm, ds, right, sub) => rows.push(
+    `<div class="strat"><div><div class="nm">${nm}</div><div class="ds">${ds}</div></div><div class="amt"><b>${right}</b>${sub?`<span class="s">${sub}</span>`:""}</div></div>`);
+
+  row("Windows profiled", `${pr.windows||0} settled 5m windows recorded`, String(pr.windows||0), "grows every window");
+  row("Sigma self-correction",
+      `×${Number(st.sigma_multiplier||1).toFixed(2)} from ${st.sigma_samples||0} lock samples (activates at 30; raw ratio EMA ${st.sigma_ratio_ema!=null?Number(st.sigma_ratio_ema).toFixed(2):"—"})`,
+      st.sigma_samples >= 30 ? "ACTIVE" : "learning…");
+  if (cal.windows)
+    row("Exact-chart calibration", `reconstructed ticks vs published stamps, ${cal.windows} windows`, fmt$(cal.mae_diff_usd), "avg settlement-diff error");
+
+  const regimes = pr.regimes || {};
+  for (const reg of ["low (<5bps)","mid (5-15bps)","high (>15bps)"]){
+    const r = regimes[reg]; if (!r) continue;
+    row(`Volatility · ${reg}`, `${r.n} windows · avg move ${fmt$(r.avg_abs_total)}`, (r.up_rate*100).toFixed(0) + "% UP", `${r.n} windows`);
+  }
+  if (pr.continuation_rate != null)
+    row("Final-minute continuation", `final minute follows mid-window trend direction in ${pr.continuation_n} windows`, (pr.continuation_rate*100).toFixed(0) + "%", "momentum evidence");
+  const wa = pr.winner_ask_mean || {};
+  const waTxt = [130,65,35].map(t => wa[t] && wa[t].mean != null ? `${t}s: ${fmt2(wa[t].mean)}` : null).filter(Boolean).join(" · ");
+  if (waTxt)
+    row("Eventual winner's ask (avg)", waTxt + " — lower early = market needs time to price the locked minute", "market lag");
+
+  const buckets = st.fair_buckets || {};
+  const bKeys = Object.keys(buckets).sort();
+  if (bKeys.length){
+    const bRow = bKeys.map(k => {
+      const b = buckets[k], lo = k*10;
+      return `<div class="strat"><div><div class="nm">Fair ${lo}–${lo+10}%</div><div class="ds">model avg ${(b.avg_fair*100).toFixed(0)}% → empirical UP ${(b.empirical_up*100).toFixed(0)}%</div></div><div class="amt"><b>n=${b.n}</b><span class="s">${b.n>=50?"correction active":"needs 50"}</span></div></div>`;
+    }).join("");
+    el.innerHTML = rows.join("") + bRow + `<p class="note">Corrections are shrunk toward the model and only activate with enough samples. Stake caps, $1 target and the 8¢ edge floor never change automatically.</p>`;
+    return;
+  }
+  el.innerHTML = rows.join("") + `<p class="note">Fair-probability buckets appear as lock samples accumulate (no correction below 50 per bucket). Stake caps, $1 target and the 8¢ edge floor never change automatically.</p>`;
+}
+
+function refresh(force=false){
+  lastRefreshAt = Date.now();
+  if (inflight){
+    if (!force || Date.now() - inflight.started < 700) return inflight.promise;
+    inflight.controller.abort();
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(()=>controller.abort(), 9000);
+  const started = Date.now();
+  const url = API_BASE + "/api/status" + (force ? "?force=1" : "");
+  const job = fetch(url, {cache:"no-store", signal:controller.signal})
+    .then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+    .then(d => {
+      if (d && (!d.server_time || d.server_time >= lastServerTime - 2)) render(d);
+    })
+    .catch(e => {
+      $("windowStatus").textContent = "reconnecting…";
+      if (e && e.name === "AbortError")
+        $("diffNote").textContent = "Live data is slow — retrying automatically…";
+      else
+        $("diffNote").textContent = "Bot server unreachable — in Termux run: cd ~/projects/btc5m-polymarket-bot && python3 app_server.py";
+    })
+    .finally(()=>{
+      clearTimeout(timer);
+      if (inflight && inflight.controller === controller) inflight = null;
+    });
+  inflight = {started, controller, promise:job};
+  return job;
 }
 
 async function post(path){
@@ -472,15 +584,58 @@ $("installBtn").onclick = async () => {
   await deferredInstall.userChoice; deferredInstall = null; $("installBtn").classList.add("hide");
 };
 
+function connectStream(){
+  if (!("EventSource" in window)) return;
+  try { if (stream) stream.close(); } catch(e){}
+  lastStreamTry = Date.now(); streamConnected = false;
+  stream = new EventSource(API_BASE + "/api/stream");
+  stream.onopen = ()=>{ streamConnected = true; };
+  stream.addEventListener("snapshot", e => {
+    try {
+      const d = JSON.parse(e.data);
+      if (d.server_time && d.server_time < lastServerTime - 2) return;
+      render(d);
+    } catch(err){}
+  });
+  stream.onerror = ()=>{ streamConnected = false; }; // EventSource auto-reconnects
+}
+
+function resume(){
+  if (document.hidden) return;
+  lastHiddenAt = 0; lastPollAt = Date.now();
+  connectStream();          // forces an immediate fresh snapshot on wake-up
+  refresh(true);
+}
+window.btc5mResume = resume; // called by the Android APK's MainActivity.onResume
+
 if (location.protocol.startsWith("http") && "serviceWorker" in navigator)
   navigator.serviceWorker.register("/sw.js").catch(()=>{});
 window.addEventListener("resize", ()=>{ if (lastLive) drawChart(lastLive); });
 
-(async function schedule(){
-  await refresh();
-  setTimeout(schedule, lastRemaining <= 150 ? 2000 : 5000);
-})();
-document.addEventListener("visibilitychange", ()=>{ if (!document.hidden) refresh(); });
+// Independent, non-dying loops: smooth local clock + fallback poll watchdog.
+setInterval(tickClock, 250);
+setInterval(()=>{
+  if (document.hidden) return;
+  const now = Date.now();
+  const rem = clockEnd ? Math.max(0, clockEnd - nowServer()) : 999;
+  const interval = !streamConnected ? (rem <= 150 ? 1500 : 2500) : 8000;
+  if (now - lastPollAt >= interval && !inflight){
+    lastPollAt = now; refresh(false);
+  }
+  if (!streamConnected && now - (lastStreamTry||0) >= 6000) connectStream();
+}, 500);
+
+document.addEventListener("visibilitychange", ()=>{
+  if (document.hidden) lastHiddenAt = Date.now();
+  else resume();
+});
+document.addEventListener("resume", resume);
+window.addEventListener("pageshow", e => { if (e.persisted) resume(); else refresh(true); });
+window.addEventListener("focus", ()=>{ if (Date.now() - lastPollAt > 1500) refresh(true); });
+window.addEventListener("online", resume);
+
+connectStream();
+refresh(true);
 </script>
 </body>
 </html>

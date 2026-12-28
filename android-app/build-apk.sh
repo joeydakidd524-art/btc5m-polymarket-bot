@@ -91,6 +91,7 @@ import android.webkit.WebViewClient;
 public class MainActivity extends Activity {
     private WebView web;
     private boolean wasPaused = false;
+    private long pausedAtMs = 0;
     private static final String SIGNAL_CHANNEL = "btc5m_signals";
     private static final int NOTIF_PERM_REQUEST = 1001;
 
@@ -173,6 +174,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         wasPaused = true;
+        pausedAtMs = System.currentTimeMillis();
         super.onPause();
         try { if (web != null) { web.onPause(); web.pauseTimers(); } } catch (Exception ignored) {}
     }
@@ -184,11 +186,18 @@ public class MainActivity extends Activity {
                 web.onResume();
                 web.resumeTimers();
                 if (wasPaused) {
+                    final long awayMs = System.currentTimeMillis() - pausedAtMs;
+                    // pauseTimers() freezes all JS timers while backgrounded;
+                    // wake the dashboard explicitly so it reloads the current
+                    // 5m window instead of showing the chart the user left on.
                     web.evaluateJavascript(
-                        "(function(){try{return (document && document.body && document.body.children && document.body.children.length) ? 'ok' : 'blank';}catch(e){return 'blank';}})()",
+                        "(function(){try{if(typeof window.btc5mResume==='function'){window.btc5mResume();return 'refreshed';}return 'no-hook';}catch(e){return 'blank';}})()",
                         value -> {
-                            try { if (value != null && value.indexOf("blank") >= 0) web.reload(); }
-                            catch (Exception ignored) {}
+                            try {
+                                boolean blank = value == null || value.indexOf("blank") >= 0;
+                                boolean noHook = value != null && value.indexOf("no-hook") >= 0;
+                                if (blank || noHook || awayMs > 60000) web.reload();
+                            } catch (Exception ignored) {}
                         });
                 }
             }
@@ -206,7 +215,7 @@ EOF
 javac -cp "$ANDROID_JAR" -d "$WORK/classes" "$WORK/src/com/btc5mpaperbot/app/MainActivity.java"
 d8 --lib "$ANDROID_JAR" --output "$WORK/dex" $(find "$WORK/classes" -name '*.class')
 aapt2 compile --dir "$WORK/res" -o "$WORK/res.zip"
-aapt2 link -o "$WORK/app-unsigned.apk" --version-code 2 --version-name 1.1 -I "$ANDROID_JAR" \
+aapt2 link -o "$WORK/app-unsigned.apk" --version-code 4 --version-name 1.3 -I "$ANDROID_JAR" \
   --manifest "$WORK/AndroidManifest.xml" -A "$WORK/assets" \
   --min-sdk-version 26 --target-sdk-version 35 --auto-add-overlay "$WORK/res.zip"
 (cd "$WORK/dex" && zip -q "$WORK/app-unsigned.apk" classes.dex)

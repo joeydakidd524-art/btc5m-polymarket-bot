@@ -4,6 +4,7 @@
 Stdlib only. Serves mobile/ statically and a small JSON API:
   GET  /api/status   live window (BRTI vs priceToBeat, bid/ask, fair %,
                      signals, chart series) + paper stats + bot state
+  GET  /api/stream   SSE live snapshots, pushed on every background refresh
   GET  /api/report   settled paper trades per strategy
   POST /api/bot/start  start the paper loop (removes STOP, spawns bot)
   POST /api/bot/stop   write STOP (kill switch) and stop the loop
@@ -33,10 +34,14 @@ import btc5m_bot as bot  # noqa: E402
 
 HOST = os.environ.get("BOT_APP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BOT_APP_PORT", "8765"))
-CACHE_SECONDS = 4
+CACHE_SECONDS = 2        # max staleness of a cached status snapshot
+BACKGROUND_REFRESH_SECONDS = 2
+STREAM_SECONDS = 2       # SSE push cadence (background loop refreshes at same rate)
+GATEWAY_TIMEOUT = 6      # bound app requests so a slow gateway never freezes the UI
 
-_cache = {"ts": 0.0, "data": None}
+_cache = {"ts": 0.0, "data": None, "window": None}
 _lock = threading.Lock()
+_refresh_stop = threading.Event()
 
 
 def pid_alive(pid):
@@ -172,16 +177,68 @@ def calibration_summary():
             "mae_settle_usd": round(sum(abs(r["err_settle"]) for r in rows) / n, 2)}
 
 
+def profile_summary():
+    """Behaviour profiles aggregated: regimes, continuation, market lag."""
+    rows = bot._load_jsonl(LOGS / "window_profiles.jsonl")
+    regimes = {}
+    for r in rows:
+        if r.get("range_final") is None or not r.get("priceToBeat"):
+            continue
+        bps = r["range_final"] / r["priceToBeat"] * 10000
+        reg = "low (<5bps)" if bps < 5 else "mid (5-15bps)" if bps < 15 else "high (>15bps)"
+        s = regimes.setdefault(reg, {"n": 0, "ups": 0, "abs_total": 0.0})
+        s["n"] += 1; s["ups"] += 1 if r.get("outcome_up") else 0
+        s["abs_total"] += abs(r.get("total_diff") or 0)
+    for s in regimes.values():
+        s["up_rate"] = round(s["ups"] / s["n"], 4) if s["n"] else 0.0
+        s["avg_abs_total"] = round(s["abs_total"] / s["n"], 2) if s["n"] else 0.0
+    cont_n = cont = 0
+    for r in rows:
+        avgs = r.get("seg_avgs") or []
+        if len(avgs) == 6 and all(a is not None for a in avgs):
+            mid, fin = avgs[4] - avgs[1], avgs[5] - avgs[4]
+            if mid and fin:
+                cont_n += 1; cont += 1 if (mid > 0) == (fin > 0) else 0
+    winner_ask = {}
+    for target in ("130", "65", "35"):
+        vals = [(r.get("winner_ask_at") or {}).get(target, {}).get("ask")
+                for r in rows]
+        vals = [v for v in vals if v is not None]
+        winner_ask[target] = {"n": len(vals),
+                              "mean": round(sum(vals) / len(vals), 4) if vals else None}
+    ups = [r for r in rows if r.get("outcome_up")]
+    dns = [r for r in rows if r.get("outcome_up") is False]
+    def avg(rs, k):
+        vals = [r[k] for r in rs if r.get(k) is not None]
+        return round(sum(vals) / len(vals), 4) if vals else None
+    return {"windows": len(rows), "regimes": regimes,
+            "continuation_rate": round(cont / cont_n, 4) if cont_n else None,
+            "continuation_n": cont_n, "winner_ask_mean": winner_ask,
+            "time_above_up": avg(ups, "time_above_ptb_frac"),
+            "time_above_down": avg(dns, "time_above_ptb_frac"),
+            "avg_flips_5s": avg(rows, "flips_5s")}
+
+
+def learning_summary():
+    return {"state": bot.load_learned_state(),
+            "profiles": profile_summary(),
+            "calibration": calibration_summary()}
+
+
 def live_snapshot():
     start = bot.window_start()
     now = int(time.time())
-    market = bot.fetch_market(start)
+    market = bot.fetch_market(start, timeout=GATEWAY_TIMEOUT)
     if not market:
-        return {"error": "current market not found", "window_start": start}
+        return {"error": "current market not found", "window_start": start,
+                "window_end": start + 300, "now": now,
+                "remaining_s": max(0, start + 300 - now)}
     apt = market.get("assetPriceTerms") or {}
-    bid, ask = bot.get_bid_ask(market)
-    candles = bot.fetch_brti_candles(start - 180, now)
-    signals, debug = bot.evaluate_window(start, market, bid, ask, candles, now)
+    bid, ask = bot.get_bid_ask(market, timeout=GATEWAY_TIMEOUT)
+    candles = bot.fetch_brti_candles(start - 180, now,
+                                     timeout=GATEWAY_TIMEOUT)
+    signals, debug = bot.evaluate_window(start, market, bid, ask, candles, now,
+                                         learned=bot.load_learned_state())
     ticks = bot.reconstruct_ticks(candles)
     if ticks:
         series = [{"t": t, "c": round(v, 2)} for t, v in sorted(ticks.items())
@@ -211,9 +268,16 @@ def live_snapshot():
 
 def status_snapshot(force=False):
     with _lock:
-        if not force and _cache["data"] is not None and \
-                time.time() - _cache["ts"] < CACHE_SECONDS:
-            return _cache["data"]
+        now = time.time()
+        win = bot.window_start(now)
+        cached = _cache["data"]
+        # Never serve a previous 5m window, and retry gateway errors quickly.
+        if not force and cached is not None and _cache["window"] == win:
+            err = (cached.get("live") or {}).get("error")
+            ttl = 0.5 if err else CACHE_SECONDS
+            if now - _cache["ts"] < ttl:
+                return cached
+        learned_now = bot.load_learned_state()
         data = {"server_time": int(time.time()), "bot": bot_state(),
                 "settings": {
                     "target_profit_usd": bot.TARGET_PROFIT,
@@ -226,6 +290,7 @@ def status_snapshot(force=False):
                     "fee_rebate_keep": bot.REBATE_KEEP,
                     "min_sigma_proj_usd": bot.MIN_SIGMA_PROJ,
                     "verdict_lock_remaining_s": bot.VERDICT_LOCK_REMAINING_S,
+                    "sigma_multiplier": learned_now.get("sigma_multiplier", 1.0),
                 }}
         try:
             data["live"] = live_snapshot()
@@ -234,14 +299,34 @@ def status_snapshot(force=False):
         data["paper"] = paper_summary()
         data["verdicts"] = verdict_summary()
         data["calibration"] = calibration_summary()
+        data["learning"] = learning_summary()
         cur = data.get("live") or {}
         slug = cur.get("market_slug")
         recent = data["verdicts"]["recent"]
         data["live"]["verdict"] = next(
             (v for v in recent if v["market_slug"] == slug), None) \
             if isinstance(cur, dict) else None
-        _cache.update(ts=time.time(), data=data)
+        data["age_s"] = round(time.time() - data["server_time"], 2)
+        _cache.update(ts=time.time(), data=data, window=bot.window_start())
         return data
+
+
+def background_refresh(stop_event=None):
+    """Keep the live snapshot warm even when no app is polling (or all apps
+    are frozen in the background). Wake immediately on a 5m window rollover.
+    """
+    while not (stop_event and stop_event.is_set()):
+        try:
+            status_snapshot(force=True)
+        except Exception:
+            pass
+        next_at = bot.window_start() + 300
+        wait_s = min(BACKGROUND_REFRESH_SECONDS,
+                     max(0.2, next_at - time.time()))
+        if stop_event:
+            stop_event.wait(wait_s)
+        else:
+            time.sleep(wait_s)
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -273,13 +358,57 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Access-Control-Max-Age", "86400")
         self.end_headers()
 
+    def _sse_frame(self, data):
+        payload = json.dumps(data, separators=(",", ":")).encode()
+        self.wfile.write(b"event: snapshot\ndata: " + payload + b"\n\n")
+        self.wfile.flush()
+
+    def stream(self):
+        """Server-pushed live snapshots: on connect and on every refresh.
+
+        EventSource reconnects automatically when the phone wakes up, so the
+        app immediately receives the current 5m window without waiting for a
+        frozen JS timer to fire.
+        """
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.wfile.write(b"retry: 1000\n\n")
+        self.wfile.flush()
+        last_id, last_hb = None, time.time()
+        try:
+            while not self.close_connection:
+                try:
+                    data = status_snapshot()
+                    did = id(data)
+                    if did != last_id:
+                        self._sse_frame(data)
+                        last_id, last_hb = did, time.time()
+                    elif time.time() - last_hb >= 10:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        last_hb = time.time()
+                except Exception:
+                    pass
+                time.sleep(0.4)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
     def do_GET(self):
-        path = urlparse(self.path).path
+        u = urlparse(self.path)
+        path = u.path
         if path == "/api/status":
-            return self._json(status_snapshot())
+            return self._json(status_snapshot(force="force=1" in u.query))
+        if path == "/api/stream":
+            return self.stream()
         if path == "/api/report":
             return self._json({**paper_summary(), "verdicts": verdict_summary(),
-                               "calibration": calibration_summary()})
+                               "calibration": calibration_summary(),
+                               "learning": learning_summary()})
         if path == "/api/health":
             return self._json({"ok": True, "bot": bot_state()})
         if path in ("/", ""):
@@ -306,8 +435,15 @@ def main():
     if not MOBILE.exists():
         raise SystemExit(f"missing mobile dir: {MOBILE}")
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv.daemon_threads = True
+    _refresh_stop.clear()
+    threading.Thread(target=background_refresh, args=(_refresh_stop,),
+                     daemon=True, name="btc5m-self-refresh").start()
     print(f"BTC 5m app: http://{HOST}:{PORT}  (paper only, Ctrl-C to stop)")
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        _refresh_stop.set()
 
 
 if __name__ == "__main__":

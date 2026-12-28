@@ -100,6 +100,37 @@ class TestVerdictSummary(unittest.TestCase):
         self.assertEqual(c["mae_ptb_usd"], 2.0)
 
 
+class TestProfileSummary(unittest.TestCase):
+    def test_regimes_continuation_winner_ask(self):
+        rows = [
+            {"outcome_up": True, "priceToBeat": 48000.0, "total_diff": 20.0,
+             "range_final": 48.0, "seg_avgs": [100, 102, 104, 106, 108, 115],
+             "winner_ask_at": {"35": {"ask": 0.7}}, "time_above_ptb_frac": 0.9,
+             "flips_5s": 4},
+            {"outcome_up": False, "priceToBeat": 48000.0, "total_diff": -30.0,
+             "range_final": 192.0, "seg_avgs": [100, 98, 96, 94, 92, 85],
+             "winner_ask_at": {"35": {"ask": 0.8}}, "time_above_ptb_frac": 0.1,
+             "flips_5s": 6},
+            {"outcome_up": True, "priceToBeat": 48000.0, "total_diff": 5.0,
+             "range_final": 38.0, "seg_avgs": [100, 101, 102, 101, 100, 105],
+             "winner_ask_at": {"35": {"ask": 0.6}}, "time_above_ptb_frac": 0.6,
+             "flips_5s": 8},
+        ]
+        with TemporaryDirectory() as td:
+            import json as _j
+            Path(td, "window_profiles.jsonl").write_text(
+                "\n".join(_j.dumps(r) for r in rows) + "\n")
+            with mock.patch.object(app, "LOGS", Path(td)):
+                s = app.profile_summary()
+        self.assertEqual(s["windows"], 3)
+        # ranges/ptb: 10bps, 40bps, 8bps -> low:0? 10bps=mid, 40=high, 8=mid
+        self.assertEqual(s["regimes"]["mid (5-15bps)"]["n"], 2)
+        self.assertEqual(s["regimes"]["high (>15bps)"]["n"], 1)
+        self.assertEqual(s["continuation_n"], 3)
+        self.assertAlmostEqual(s["continuation_rate"], 2/3, places=4)
+        self.assertAlmostEqual(s["winner_ask_mean"]["35"]["mean"], 0.7)
+
+
 class TestBotControl(unittest.TestCase):
     def test_start_and_stop_with_fake_process(self):
         class FakePopen:
@@ -151,6 +182,81 @@ class TestHttp(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as cm:
             self._get("/api/nope")
         self.assertEqual(cm.exception.code, 404)
+
+
+class TestSelfRefresh(unittest.TestCase):
+    def setUp(self):
+        app._cache.update(ts=0.0, data=None, window=None)
+        self.start = bot.window_start()
+        self.market = {
+            "slug": "cpc-btc-updown-5m-test", "status": "MARKET_STATUS_OPEN",
+            "feeCoefficient": 0.0695,
+            "assetPriceTerms": {"priceToBeat": {"value": "100.0", "currency": "USD"}},
+        }
+
+    def _patch_gateway(self):
+        return (
+            mock.patch.object(bot, "fetch_market", return_value=self.market),
+            mock.patch.object(bot, "fetch_bbo", return_value=(0.80, 0.82)),
+            mock.patch.object(bot, "fetch_brti_candles",
+                              side_effect=lambda f, t: fake_candles(self.start)),
+        )
+
+    def test_cache_never_reuses_previous_window(self):
+        p = self._patch_gateway()
+        with p[0], p[1], p[2]:
+            first = app.status_snapshot(force=True)
+            self.assertEqual(first["live"]["window_start"], self.start)
+            # Same window -> cache hit (no extra gateway calls)
+            self.assertIs(app.status_snapshot(), first)
+            # New 5m window -> must not serve the old window's chart
+            with mock.patch.object(bot, "window_start", return_value=self.start + 300):
+                second = app.status_snapshot()
+            self.assertIsNot(second, first)
+            self.assertNotEqual(second["server_time"], 0)
+
+    def test_bounded_gateway_timeout_and_force_refresh(self):
+        p = self._patch_gateway()
+        with p[0], p[1], p[2]:
+            first = app.status_snapshot(force=True)
+            self.assertIs(app.status_snapshot(), first)
+            forced = app.status_snapshot(force=True)
+            self.assertIsNot(forced, first)
+            p[0].assert_called_with(self.start, timeout=app.GATEWAY_TIMEOUT)
+            p[1].assert_called_with(self.market["slug"], timeout=app.GATEWAY_TIMEOUT)
+
+    def test_background_refresh_and_sse_stream(self):
+        p = self._patch_gateway()
+        with p[0], p[1], p[2]:
+            stop = threading.Event()
+            t = threading.Thread(target=app.background_refresh, args=(stop,), daemon=True)
+            t.start()
+            deadline = time.time() + 5
+            while app._cache["data"] is None and time.time() < deadline:
+                time.sleep(0.05)
+            stop.set()
+            t.join(timeout=2)
+            self.assertIsNotNone(app._cache["data"])
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                import socket
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                    sock.settimeout(5)
+                    sock.sendall(b"GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    buf = b""
+                    while b"event: snapshot" not in buf or b"\r\n\r\n" not in buf.split(b"event: snapshot")[1]:
+                        chunk = sock.recv(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    self.assertIn(b"event: snapshot", buf)
+                    self.assertIn(b"window_start", buf)
+            finally:
+                srv.shutdown()
 
 
 if __name__ == "__main__":
