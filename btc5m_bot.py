@@ -115,6 +115,48 @@ def slugs_for(start):
     return f"btc-updown-5m-{s}", f"cpc-btc-updown-5m-{s}"
 
 
+BINANCE_DATA_BASE = "https://data-api.binance.vision"
+
+
+def fetch_binance_trades(symbol="BTCUSDT", limit=50, timeout=10):
+    """Recent spot trades from Binance's public data mirror (no key needed).
+    Returns a list of {id, price, qty, quoteQty, time, isBuyerMaker}."""
+    url = f"{BINANCE_DATA_BASE}/api/v3/trades?symbol={symbol}&limit={limit}"
+    try:
+        data = http_get_json(url, timeout=timeout)
+    except Exception:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def median_of(values):
+    """Median of a non-empty list (0.0 for empty)."""
+    if not values:
+        return 0.0
+    s = sorted(values)
+    n = len(s)
+    if n % 2:
+        return s[n // 2]
+    return (s[n // 2 - 1] + s[n // 2]) / 2.0
+
+
+def detect_whales(trades, mult=3.0, max_n=5):
+    """Whale detection: flag recent trades whose qty exceeds mult × the
+    median qty of the sample. Returns (median_qty, whale_rows)."""
+    qtys = [float(t.get("qty") or 0) for t in trades if t.get("qty") is not None]
+    med = median_of(qtys)
+    whales = []
+    for t in trades[:max_n]:
+        try:
+            q = float(t["qty"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if med > 0 and q > med * mult:
+            whales.append({"id": t.get("id"), "price": float(t["price"]),
+                            "qty": q, "time": t.get("time")})
+    return med, whales
+
+
 def fetch_market(start, timeout=20):
     event_slug, _ = slugs_for(start)
     d = http_get_json(f"{GATEWAY}/events/slug/{event_slug}", timeout=timeout)

@@ -108,13 +108,29 @@ class TestDataCoverage(unittest.TestCase):
         by = {r["category"]: r for r in d["rows"]}
         self.assertEqual(by["OHLCV"]["available"], True)
         self.assertEqual(by["Liquidity"]["available"], True)
-        self.assertEqual(by["Transactions"]["available"], False)
+        self.assertEqual(by["Transactions"]["available"], True)
         self.assertEqual(by["Token metadata"]["available"], True)
         self.assertEqual(by["Holder data"]["available"], False)
         self.assertIsNotNone(by["OHLCV"]["source"])
         self.assertIsNotNone(by["Liquidity"]["source"])
-        self.assertIsNone(by["Transactions"]["source"])
+        self.assertIsNotNone(by["Transactions"]["source"])
         self.assertIsNone(by["Holder data"]["source"])
+
+
+class TestWhaleWatch(unittest.TestCase):
+    def setUp(self):
+        app._WHALE_CACHE["ts"] = 0.0
+        app._WHALE_CACHE["data"] = None
+
+    def test_whale_watch(self):
+        trades = [{"id": i, "price": 100.0, "qty": q, "time": i}
+                  for i, q in enumerate([0.001, 0.001, 0.05, 0.001])]
+        with mock.patch.object(app.bot, "fetch_binance_trades", return_value=trades):
+            w = app.whale_watch()
+        self.assertEqual(w["n"], 4)
+        self.assertEqual(len(w["whales"]), 1)
+        self.assertAlmostEqual(w["median_qty"], 0.001, places=4)
+        self.assertEqual(w["whales"][0]["id"], 2)
 
 
 class TestProfileSummary(unittest.TestCase):

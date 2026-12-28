@@ -316,5 +316,15 @@ class TestNewStrategies(unittest.TestCase):
                          [])
 
 
+class TestWhaleDetection(unittest.TestCase):
+    def test_detect_whales_flags_large_qty(self):
+        trades = [{"id": i, "price": 100.0, "qty": q, "time": i}
+                  for i, q in enumerate([0.001, 0.001, 0.05, 0.001])]
+        med, whales = b.detect_whales(trades)
+        self.assertAlmostEqual(med, 0.001, places=4)
+        self.assertEqual([w["id"] for w in whales], [2])
+        self.assertEqual(b.detect_whales([]), (0.0, []))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

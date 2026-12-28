@@ -234,10 +234,10 @@ DATA_COVERAGE = [
      "latency": "1-10 s",
      "available": True,
      "source": "GET /v1/markets/{slug}/bbo (best bid/ask)"},
-    {"category": "Transactions", "use": "Whale detection, MEV",
+    {"category": "Transactions", "use": "Whale detection",
      "latency": "Sub-second",
-     "available": False,
-     "source": None},
+     "available": True,
+     "source": "data-api.binance.vision /api/v3/trades?symbol=BTCUSDT (whale detection)"},
     {"category": "Token metadata", "use": "Discovery, filtering",
      "latency": "Minutes (slow-moving)",
      "available": True,
@@ -253,6 +253,25 @@ def data_coverage():
     """Data categories mapped onto what the Polymarket US gateway actually
     serves (events, markets, BBO quotes, 1s asset-price candles)."""
     return {"rows": DATA_COVERAGE}
+
+
+_WHALE_CACHE = {"ts": 0.0, "data": None}
+_WHALE_CACHE_TTL = 60.0
+
+
+def whale_watch(force=False):
+    """Recent spot trades (Binance public mirror) + whale flags (qty > 3x median).
+    Cached briefly (60s) to avoid hammering the public mirror on every status poll."""
+    now = time.time()
+    if not force and _WHALE_CACHE["ts"] and now - _WHALE_CACHE["ts"] < _WHALE_CACHE_TTL:
+        return _WHALE_CACHE["data"]
+    trades = bot.fetch_binance_trades()
+    med, whales = bot.detect_whales(trades)
+    data = {"n": len(trades), "median_qty": round(med, 6) if trades else None,
+            "whales": whales}
+    _WHALE_CACHE["data"] = data
+    _WHALE_CACHE["ts"] = now
+    return data
 
 
 def live_snapshot():
@@ -333,6 +352,7 @@ def status_snapshot(force=False):
         data["calibration"] = calibration_summary()
         data["learning"] = learning_summary()
         data["data_coverage"] = data_coverage()
+        data["whales"] = whale_watch()
         data["deployment"] = bot.deployment_status()
         cur = data.get("live") or {}
         slug = cur.get("market_slug")
@@ -444,6 +464,7 @@ class Handler(SimpleHTTPRequestHandler):
                                "calibration": calibration_summary(),
                                "learning": learning_summary(),
                                "data_coverage": data_coverage(),
+                               "whales": whale_watch(),
                                "deployment": bot.deployment_status()})
         if path == "/api/health":
             return self._json({"ok": True, "bot": bot_state()})

@@ -71,12 +71,17 @@ point of testing cheaply.
 
 ## Data coverage (informational)
 
-The app/API surface each data category mapped onto what the Polymarket US
-gateway actually serves: OHLCV → asset-price 1s candles (`/v1/asset-prices/history`),
+The app/API surface each data category mapped onto a real source:
+OHLCV → asset-price 1s candles (`/v1/asset-prices/history`),
 Liquidity → BBO quotes (`/v1/markets/{slug}/bbo`), Token metadata →
-event/market metadata. Transactions (whale detection, MEV) and Holder data
-(copy trading) have no Polymarket US endpoints, so they are reported
+event/market metadata, Transactions (whale detection) → Binance public
+data mirror (`https://data-api.binance.vision/api/v3/trades?symbol=BTCUSDT`).
+Holder data (copy trading) has no public source, so it is reported
 unavailable.
+
+Whale watch: `/api/status` and `/api/report` include a `whales` block —
+recent BTC spot trades (last 50) from the Binance mirror, with whale flags
+(qty > 3× median) and the median qty. The app shows a "Whale watch" card.
 
 ## Run it (dry / paper — no keys, no SDK needed)
 

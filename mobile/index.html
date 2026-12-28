@@ -145,7 +145,12 @@
     <thead><tr><th>Category</th><th>Use</th><th>Latency</th><th>Available from Polymarket US</th></tr></thead>
     <tbody></tbody>
   </table>
-  <p class="note">Mapped onto the Polymarket US endpoints this bot uses: OHLCV → asset-price 1s candles, Liquidity → BBO quotes, Token metadata → event/market metadata. Transactions and Holder data have no Polymarket US endpoints.</p>
+  <p class="note">Mapped onto real endpoints: OHLCV → asset-price 1s candles, Liquidity → BBO quotes, Token metadata → event/market metadata; Transactions (whale detection) via the Binance public data mirror; Holder data has no public source.</p>
+</section>
+
+<section class="card" aria-label="Whale watch">
+  <h2>Whale watch — recent BTC spot trades</h2>
+  <div id="whaleList"><p class="note">Loading recent trades…</p></div>
 </section>
 
 <section class="card" aria-label="Paper bot control">
@@ -473,6 +478,7 @@ function render(d){
 
   renderLearning(d);
   renderDataCoverage(d);
+  renderWhaleWatch(d);
 
   const s = d.settings || {};
   const rows = [
@@ -497,6 +503,21 @@ function renderDataCoverage(d){
   const rows = (d.data_coverage || {}).rows || [];
   el.querySelector("tbody").innerHTML = rows.map(r =>
     `<tr><td>${r.category}</td><td>${r.use}</td><td>${r.latency}</td><td>${r.available ? "yes" : "no (no endpoint)"}</td></tr>`).join("");
+}
+
+function renderWhaleWatch(d){
+  const el = $("whaleList"); if (!el) return;
+  const w = (d && d.whales) || {};
+  if (!w || w.n == null){
+    el.innerHTML = `<p class="note">Whale watch unavailable (gateway unreachable).</p>`;
+    return;
+  }
+  if (!w.whales || !w.whales.length){
+    el.innerHTML = `<p class="note">No whale-sized trades in the last ${w.n} BTC spot trades (median qty ${w.median_qty}).</p>`;
+    return;
+  }
+  el.innerHTML = `<p class="note">Median qty ${w.median_qty} · ${w.whales.length} whale-sized trade(s) (qty &gt; 3× median):</p>` +
+    w.whales.map(x => `<div class="trade"><span class="tag loss">WHALE</span><span><b>id ${x.id}</b> @ ${fmt2(x.price)} · qty ${x.qty}</span><span class="r"><span class="s mut">t=${x.time}</span></span></div>`).join("");
 }
 
 function renderLearning(d){
