@@ -964,8 +964,6 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             debug[f"edge_{side}"] = round(fair - paid, 4)
         conf, conf_reason = trade_confidence(debug, learned, remaining)
         req = required_confidence(remaining, learned, regime=regime)
-        conf, conf_reason = trade_confidence(debug, learned, remaining)
-        req = required_confidence(remaining, learned, regime=regime)
         # External market-move context (Binance spot/futures/depth). CONTEXT ONLY:
         # does not change Polymarket/BRTI settlement signal or trade decisions.
         ctx = market_context or market_risk_context(candles, now=now)
@@ -979,14 +977,17 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
 
         def _add_a(side, fair, paid, forced=False):
             edge = fair - paid
-            sized = size_for_target(paid, theta, target_usd=target_usd)
-            if not sized:
-                # force smallest possible sizing fallback
+            if forced:
+                # Forced learning trades use minimum size to limit downside.
                 contracts = 1.0
-                stake = round(contracts * paid, 2)
-                if stake > MAX_STAKE_PER_WINDOW or stake <= 0:
+                stake = round(contracts * max(0.01, min(paid, 0.99)), 2)
+                if stake <= 0 or stake > MAX_STAKE_PER_WINDOW:
                     return False
                 sized = (contracts, stake)
+            else:
+                sized = size_for_target(paid, theta, target_usd=target_usd)
+                if not sized:
+                    return False
             contracts, stake = sized
             signals.append({
                 "strategy": "A_projection", "side": side,
@@ -1015,19 +1016,25 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             if _add_a(side, fair, paid, forced=False):
                 picked = True
 
-        # Forced learning mode: always take a trade every window so the bot learns.
+        # Forced learning mode: take one trade per window, but only when the
+        # model has a real direction and we've seen enough of the window.
+        # This avoids early coin-flip entries like the 17:25Z loss.
         if not picked and sides:
-            # choose side by model fair probability, then by better edge
-            best = max(sides, key=lambda x: (x[1] - x[2], x[1]))
+            best = max(sides, key=lambda x: (x[1], -(x[2] or 999)))  # highest model fair
             side, fair, paid = best
-            # If paid is too extreme/missing sizing, fall back to other side.
-            if paid > 0.95 and len(sides) > 1:
-                best2 = min(sides, key=lambda x: x[2])
-                side, fair, paid = best2
-            if paid <= 0.99:
+            edge = fair - paid
+            min_fair = 0.52 if remaining <= 120 else 0.55
+            late_enough = remaining <= 180  # wait past first minute
+            if late_enough and fair >= min_fair and paid <= 0.95:
                 _add_a(side, fair, paid, forced=True)
                 debug["forced_learning_trade"] = True
-                debug["forced_reason"] = "no confident edge signal; taking model-preferred side for learning"
+                debug["forced_reason"] = (
+                    f"learning trade: model favored {side} fair={fair:.2f} edge={edge:+.2f} "
+                    f"conf={conf:.2f}/{req:.2f} (small size)")
+            else:
+                debug["forced_wait"] = (
+                    f"waiting for better learning entry (rem={remaining}s fair={fair:.2f} "
+                    f"min_fair={min_fair:.2f} paid={paid:.2f})")
     else:
         conf, conf_reason = trade_confidence(debug, learned, remaining)
         debug.update({"confidence": conf,
@@ -1070,13 +1077,9 @@ def window_verdict(signals, debug, a_trade, market_slug, now):
         src = next((s for s in signals if s["strategy"] == "A_projection"), None)
         source = "A_signal_at_lock"
     if src is not None:
-        # Follow current model direction (learning mode: no NO_TRADE).
-        fair_up_now = debug.get("fair_up")
+        # Report the actual logged paper trade (do not rewrite side/price after the fact).
         side = src["side"]
         fair_prob = src.get("fair_prob")
-        if fair_up_now is not None:
-            side = "YES" if fair_up_now >= 0.5 else "NO"
-            fair_prob = fair_up_now if side == "YES" else (1.0 - fair_up_now)
         cur_paid = None
         if src["side"] == "YES":
             cur_paid = debug.get("ask_yes")

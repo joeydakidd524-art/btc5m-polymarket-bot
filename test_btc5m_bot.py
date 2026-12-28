@@ -150,13 +150,14 @@ class TestVerdict(unittest.TestCase):
         self.assertEqual(v["action"], "BUY_DOWN")
         self.assertEqual(v["source"], "A_signal_at_lock")
 
-    def test_earlier_entry_follows_model_direction(self):
+    def test_earlier_entry_reports_logged_trade(self):
         trade = {"side": "NO", "paid_price": 0.34, "fair_prob": 0.67, "edge": 0.33,
                  "contracts": 1.5, "gross_stake": 0.56}
         v = b.window_verdict([], self._debug(fair_up=0.53, ask_yes=0.22, bid_yes=0.21),
                              trade, "mX", 1_700_000_000)
-        # Learning mode: follow current model (fair_up 0.53 => UP).
-        self.assertEqual(v["action"], "BUY_UP")
+        # Report the actual logged trade; do not rewrite side after the fact.
+        self.assertEqual(v["action"], "BUY_DOWN")
+        self.assertEqual(v["side"], "NO")
 
     def test_entry_still_valid_flag(self):
         trade = {"side": "YES", "paid_price": 0.60, "fair_prob": 0.85, "edge": 0.25,
