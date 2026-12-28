@@ -266,19 +266,29 @@ def data_coverage():
 _WHALE_CACHE = {"ts": 0.0, "data": None}
 _WHALE_CACHE_TTL = 60.0
 _WHALE_LOCK = threading.Lock()
+_WHALE_REFRESHING = threading.Lock()
+
+_WHALE_EMPTY = {
+    "n": 0, "median_qty": None, "buy_usd": 0.0, "sell_usd": 0.0, "net_usd": 0.0,
+    "buy_pct": 50.0, "pressure": "neutral", "whales": [], "largest": [],
+    "depth": None, "futures_taker": None, "alert": None,
+    "source": "Binance public spot (trades + depth) + futures taker ratio",
+    "updated_at": 0, "loading": True,
+}
 
 
-def whale_watch(force=False):
-    """BTC whale/flow watch (public Binance spot trades + depth). Cached."""
+def _compute_whale_watch():
     now = time.time()
-    with _WHALE_LOCK:
-        if not force and _WHALE_CACHE["ts"] and now - _WHALE_CACHE["ts"] < _WHALE_CACHE_TTL:
-            return _WHALE_CACHE["data"]
-    trades = bot.fetch_binance_trades(limit=200)
+    trades = bot.fetch_binance_trades(limit=200, timeout=5)
     flow = bot.whale_flow_summary(trades)
-    depth = bot.fetch_binance_depth(limit=100)
-    futures_taker = bot.fetch_futures_taker_ratio(period="5m")
-    # simple alert the bot/UI can use
+    try:
+        depth = bot.fetch_binance_depth(limit=100, timeout=5)
+    except Exception:
+        depth = None
+    try:
+        futures_taker = bot.fetch_futures_taker_ratio(period="5m", timeout=5)
+    except Exception:
+        futures_taker = None
     alert = None
     buy_pct = flow.get("buy_pct", 50.0)
     whales = flow.get("whales") or []
@@ -293,7 +303,6 @@ def whale_watch(force=False):
         alert = {"level": "medium", "text": f"Strong aggressive buy flow ({buy_pct:.0f}% taker buys)."}
     elif buy_pct <= 35:
         alert = {"level": "medium", "text": f"Strong aggressive sell flow ({buy_pct:.0f}% taker buys)."}
-    # futures taker confirmation/context
     if futures_taker and taker_bias in ("aggressive buys", "aggressive sells"):
         extra = f" Futures 5m taker ratio {taker_ratio} ({taker_bias})."
         if alert:
@@ -322,15 +331,72 @@ def whale_watch(force=False):
     return data
 
 
+def _refresh_whale_async():
+    if not _WHALE_REFRESHING.acquire(blocking=False):
+        return
+    def run():
+        try:
+            _compute_whale_watch()
+        except Exception:
+            pass
+        finally:
+            _WHALE_REFRESHING.release()
+    threading.Thread(target=run, daemon=True, name="btc5m-whales").start()
+
+
+def whale_watch(force=False):
+    """BTC whale/flow watch (public Binance spot trades + depth). Cached.
+
+    Never blocks the live chart/status path: return stale/empty immediately and
+    refresh in background when needed.
+    """
+    now = time.time()
+    with _WHALE_LOCK:
+        cached = _WHALE_CACHE["data"]
+        age = now - _WHALE_CACHE["ts"] if _WHALE_CACHE["ts"] else None
+    if cached and age is not None and age < _WHALE_CACHE_TTL and not force:
+        return cached
+    if force:
+        # Explicit force (rare) still tries inline but with short timeouts.
+        try:
+            return _compute_whale_watch()
+        except Exception:
+            return cached or dict(_WHALE_EMPTY)
+    # Stale/missing: if we have stale data, serve it and refresh async.
+    if cached:
+        _refresh_whale_async()
+        return cached
+    # No cache at all: compute inline (short timeouts) so first snapshot has data.
+    try:
+        return _compute_whale_watch()
+    except Exception:
+        _refresh_whale_async()
+        return dict(_WHALE_EMPTY)
+
+
 def live_snapshot():
     start = bot.window_start()
     now = int(time.time())
-    market = bot.fetch_market(start, timeout=GATEWAY_TIMEOUT)
-    # Always fetch candles so the new chart shows immediately, even if market metadata lags.
-    try:
-        candles = bot.fetch_brti_candles(start - 180, now, timeout=GATEWAY_TIMEOUT)
-    except Exception:
-        candles = []
+
+    # Fetch market metadata and candles in parallel (independent).
+    market = None
+    candles = []
+    def _m():
+        nonlocal market
+        try:
+            market = bot.fetch_market(start, timeout=GATEWAY_TIMEOUT)
+        except Exception:
+            market = None
+    def _c():
+        nonlocal candles
+        try:
+            candles = bot.fetch_brti_candles(start - 180, now, timeout=GATEWAY_TIMEOUT)
+        except Exception:
+            candles = []
+    tm = threading.Thread(target=_m, daemon=True)
+    tc = threading.Thread(target=_c, daemon=True)
+    tm.start(); tc.start(); tm.join(timeout=GATEWAY_TIMEOUT + 1); tc.join(timeout=GATEWAY_TIMEOUT + 1)
+
     ticks = bot.reconstruct_ticks(candles)
     if ticks:
         series = [{"t": t, "c": round(v, 2)} for t, v in sorted(ticks.items())
@@ -341,9 +407,7 @@ def live_snapshot():
 
     if not market:
         # Still provide chart/series during early rollover while market appears.
-        cur = None
-        if series:
-            cur = series[-1]["c"]
+        cur = series[-1]["c"] if series else None
         return {"error": "market starting… loading live chart",
                 "window_start": start, "window_end": start + 300, "now": now,
                 "remaining_s": max(0, start + 300 - now),
@@ -351,7 +415,10 @@ def live_snapshot():
                 "price_to_beat": None}
 
     apt = market.get("assetPriceTerms") or {}
-    bid, ask = bot.get_bid_ask(market, timeout=GATEWAY_TIMEOUT)
+    try:
+        bid, ask = bot.get_bid_ask(market, timeout=GATEWAY_TIMEOUT)
+    except Exception:
+        bid, ask = None, None
     signals, debug = bot.evaluate_window(start, market, bid, ask, candles, now,
                                          learned=bot.load_learned_state())
     return {
@@ -392,7 +459,8 @@ def _cache_put(data, window):
 def _compute_snapshot():
     """Build a fresh snapshot (network + disk I/O). Never hold _lock here."""
     learned_now = bot.load_learned_state()
-    data = {"server_time": int(time.time()), "bot": bot_state(),
+    bot_st = bot_state()
+    data = {"server_time": int(time.time()), "bot": bot_st,
             "settings": {
                 "target_profit_usd": bot.TARGET_PROFIT,
                 "max_stake_per_window_usd": bot.MAX_STAKE_PER_WINDOW,
@@ -423,10 +491,8 @@ def _compute_snapshot():
     data["learning"] = learning_summary()
     data["data_coverage"] = data_coverage()
     data["whales"] = whale_watch()
-    try:
-        data["risk"] = bot.kill_switch_reason()
-    except Exception:
-        data["risk"] = {"triggered": False, "reason": None}
+    # Reuse bot_state() risk computation to avoid duplicate heavy settlement reads.
+    data["risk"] = bot_st.get("kill_switch") or {"triggered": False, "reason": None}
     live = data.get("live") or {}
     series = live.get("series") or []
     data["market_context"] = {
