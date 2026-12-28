@@ -167,18 +167,16 @@ class TestVerdict(unittest.TestCase):
         self.assertEqual(v["action"], "BUY_UP")
         self.assertFalse(v["entry_still_valid"])  # ask ran to 0.95 > max pay 0.62
 
-    def test_forced_trade_when_too_close(self):
+    def test_no_trade_too_close(self):
         v = b.window_verdict([], self._debug(diff_vs_series_pre=1.0, fair_up=0.55),
                              None, "m3", 1_700_000_000)
-        # Learning mode: no NO_TRADE when model has a read.
-        self.assertEqual(v["action"], "BUY_UP")
-        self.assertIn("Learning trade", v["reason"])
+        self.assertEqual(v["action"], "NO_TRADE")
+        self.assertIn("Too close", v["reason"])
 
-    def test_forced_trade_when_no_edge(self):
+    def test_no_trade_no_edge(self):
         v = b.window_verdict([], self._debug(), None, "m4", 1_700_000_000)
-        # Learning mode: no NO_TRADE when model has a read.
-        self.assertEqual(v["action"], "BUY_UP")
-        self.assertIn("Learning trade", v["reason"])
+        self.assertEqual(v["action"], "NO_TRADE")
+        self.assertIn("edge-after-fees", v["reason"])
 
 
 class TestLearning(unittest.TestCase):
