@@ -75,6 +75,10 @@ MIN_SIGMA_PROJ = 10.00          # USD floor for projected-settlement sigma.
 REBATE_KEEP = 0.30              # pay 30% of gross taker fee during 70% rebate promo
 POLL_SECONDS = 5
 CHEAP_YES_MAX_ASK = 0.40        # strategy B trigger (docs example rule)
+CHEAP_NO_MAX_ASK = 0.40        # strategy C trigger: NO paid (1 - bid) <= 0.40
+FADE_Z_MIN = 2.0              # strategy D trigger: |z| at least this (overextension)
+VOL_GATE_FACTOR = 2.0         # strategy F: skip trading when current vol exceeds
+                               # this × the median vol of the series
 CONFIDENCE_MIN_SAMPLES = 30     # min horizon/bucket samples before confidence is "proven"
 # ---------------------------------------------------------------
 
@@ -288,6 +292,26 @@ def yes_price_for(intent_side, paid_price):
 
 # ---- order funnel: the ONLY path that can submit (dry unless operator opts in) ----
 
+def _micro_live_guard(order):
+    """Operator-only micro-live deployment guardrails (Week 9+).
+
+    Prevents accidental scaling. Only applies when live trading is explicitly
+    enabled by the operator; default remains dry paper.
+    """
+    max_trades = int(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_TRADES", "100"))
+    max_stake = float(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_STAKE_USD", "5"))
+    stake = float(order.get("contracts", 0)) * float(order.get("paid_price", 0))
+    if stake > max_stake + 1e-9:
+        return False, f"micro-live stake ${stake:.2f} exceeds cap ${max_stake:.2f}"
+    orders = _load_jsonl(LOG_DIR / "orders.jsonl")
+    live_count = sum(1 for o in orders if not o.get("dry", True))
+    if live_count >= max_trades:
+        return False, f"micro-live trade count {live_count} reached max {max_trades}"
+    if os.environ.get("POLYMARKET_MICRO_LIVE_CONFIRMED") != "1":
+        return False, "set POLYMARKET_MICRO_LIVE_CONFIRMED=1 for micro-live deployment"
+    return True, "ok"
+
+
 def send_order(order, client=None, log_path=None):
     """order: dict with marketSlug, side ('YES'/'NO'), paid_price, contracts.
 
@@ -314,6 +338,11 @@ def send_order(order, client=None, log_path=None):
         _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
         return {"id": "DRY-<not-sent>", "dry": True}
     # Live branch: operator-run only. Keys read from env, never printed/logged.
+    ok, reason = _micro_live_guard(order)
+    if not ok:
+        record["blocked"] = reason
+        _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
+        return {"id": "BLOCKED-<micro-live-guard>", "dry": True, "blocked": reason}
     if client is None:
         from polymarket_us import PolymarketUS  # lazy: dry/paper needs no SDK
         client = PolymarketUS(key_id=os.environ["POLYMARKET_KEY_ID"],
@@ -329,10 +358,12 @@ def send_order(order, client=None, log_path=None):
         "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
         "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
     }
+    t0 = time.time()
     client.orders.preview({"request": sdk_order})  # preview before create
     resp = client.orders.create(sdk_order)
     record["dry"] = False
     record["order_id"] = resp.get("id")
+    record["latency_ms"] = int((time.time() - t0) * 1000)
     _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
     return resp
 
@@ -351,6 +382,80 @@ def _load_jsonl(path):
     if not path.exists():
         return []
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+
+
+def _log_latency(kind, ms, ok=True, err=None):
+    row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "kind": kind, "ms": round(ms, 1), "ok": bool(ok)}
+    if err:
+        row["err"] = str(err)[:200]
+    _append_jsonl(LOG_DIR / "latency.jsonl", row)
+
+
+def timed_call(kind, fn, *args, **kwargs):
+    t0 = time.time()
+    try:
+        out = fn(*args, **kwargs)
+        _log_latency(kind, (time.time() - t0) * 1000, ok=True)
+        return out
+    except Exception as e:
+        _log_latency(kind, (time.time() - t0) * 1000, ok=False, err=type(e).__name__)
+        raise
+
+
+def deployment_status():
+    """Forward-test / micro-live readiness report (paper-first)."""
+    trades = _load_jsonl(LOG_DIR / "paper_trades.jsonl")
+    resolutions = _load_jsonl(LOG_DIR / "resolutions.jsonl")
+    res = {r["market_slug"]: (r["priceToBeat"], r["settlementPrice"]) for r in resolutions}
+    settled = [t for t in settle_paper_trades(trades, res) if t["outcome"] != "unresolved"]
+    verdicts = _load_jsonl(LOG_DIR / "verdicts.jsonl")
+    lat = _load_jsonl(LOG_DIR / "latency.jsonl")[-500:]
+    lat_ok = [r["ms"] for r in lat if r.get("ok") and r.get("ms") is not None]
+    orders = _load_jsonl(LOG_DIR / "orders.jsonl")
+    live_orders = [o for o in orders if not o.get("dry", True)]
+    blocked = [o for o in orders if o.get("blocked")]
+    pnl = sum(t.get("pnl_net_of_rebate", 0) for t in settled)
+    wins = sum(1 for t in settled if t.get("outcome") == "won")
+    # Simple slippage proxy: difference between signal paid_price and verdict paid_at_lock when present.
+    by_slug = {v["market_slug"]: v for v in verdicts}
+    slips = []
+    for t in trades:
+        v = by_slug.get(t.get("market_slug"))
+        if not v:
+            continue
+        cur = v.get("paid_at_lock")
+        if cur is not None and t.get("paid_price") is not None:
+            slips.append(float(cur) - float(t["paid_price"]))
+    return {
+        "stage": "paper_forward_test" if not live_orders else "micro_live",
+        "paper_trades_total": len(trades),
+        "paper_trades_resolved": len(settled),
+        "paper_wins": wins,
+        "paper_win_rate": round(wins / len(settled), 4) if settled else None,
+        "paper_net_pnl_after_rebate": round(pnl, 4),
+        "verdicts": len(verdicts),
+        "latency_samples": len(lat_ok),
+        "latency_ms_avg": round(sum(lat_ok) / len(lat_ok), 1) if lat_ok else None,
+        "latency_ms_p95": round(sorted(lat_ok)[int(0.95 * (len(lat_ok)-1))], 1) if lat_ok else None,
+        "latency_ok_rate": round(sum(1 for r in lat if r.get("ok")) / len(lat), 4) if lat else None,
+        "slippage_samples": len(slips),
+        "slippage_avg": round(sum(slips) / len(slips), 4) if slips else None,
+        "live_orders": len(live_orders),
+        "blocked_orders": len(blocked),
+        "micro_live_guards": {
+            "POLYMARKET_LIVE_TRADING": os.environ.get("POLYMARKET_LIVE_TRADING") == "1",
+            "POLYMARKET_MICRO_LIVE_CONFIRMED": os.environ.get("POLYMARKET_MICRO_LIVE_CONFIRMED") == "1",
+            "max_trades": int(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_TRADES", "100")),
+            "max_stake_usd": float(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_STAKE_USD", "5")),
+        },
+        "ready_for_micro_live": (len(settled) >= 100 and pnl > 0 and len(lat_ok) >= 20),
+        "notes": [
+            "Paper-forward-test first: verify fills/latency/reliability before any live money.",
+            "Micro-live means tiny size (5-10% intended) + hard caps + operator confirmation.",
+            "No live trading is enabled by this report; operator controls env flags only."
+        ],
+    }
 
 
 def first_minute_features(candles, start, ptb):
@@ -443,6 +548,16 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
         debug["reason"] = "no priceToBeat or no BRTI candles yet"
         return signals, debug
     debug.update(proj)
+    # Strategy F gate: model-based trading is skipped when the current
+    # vol exceeds VOL_GATE_FACTOR × the median vol of the series.
+    vol_ok = True
+    vol_med = series_vol(candles, n=10**9) if candles else 0.0
+    vol_now = series_vol(candles, n=60) if candles else 0.0
+    if vol_med > 0:
+        vol_ok = vol_now <= VOL_GATE_FACTOR * vol_med
+    debug["vol_gate_ok"] = vol_ok
+    debug["vol_now"] = round(vol_now, 2)
+    debug["vol_med"] = round(vol_med, 2)
     min_abs_diff = max(1.0, MIN_ABS_DIFF_FRAC * ptb)
     learned = learned or {}
     sigma_mult = min(1.8, max(0.7, float(learned.get("sigma_multiplier") or 1.0)))
@@ -464,7 +579,7 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
                   "diff_vs_published_ptb": proj["projected_settlement"] - ptb})
 
     # Strategy A: full-window projection, confidence-gated (no time lock).
-    if TRADE_REMAINING_MIN <= remaining <= TRADE_REMAINING_MAX:
+    if TRADE_REMAINING_MIN <= remaining <= TRADE_REMAINING_MAX and vol_ok:
         sides = []
         if ask is not None:
             sides.append(("YES", fair_up, ask))
@@ -521,6 +636,46 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
                 "confidence": debug.get("confidence"),
                 "confidence_required": debug.get("confidence_required"),
                 "horizon": horizon_bucket(remaining)})
+    # Strategy C: cheap NO (mirror of B on the NO side: 1 - bid <= 0.40).
+    if bid is not None and (1.0 - bid) <= CHEAP_NO_MAX_ASK and remaining >= 30:
+        side = "NO"
+        fair = 1.0 - fair_up
+        paid = 1.0 - bid
+        sized = size_for_target(paid, theta, target_usd=target_usd)
+        if sized:
+            contracts, stake = sized
+            signals.append({
+                "strategy": "C_cheap_no", "side": side, "paid_price": paid,
+                "fair_prob": fair, "edge": fair - paid,
+                "contracts": contracts, "gross_stake": stake,
+                "theta_gross": theta, "target_profit_usd": target_usd,
+                "confidence": debug.get("confidence"),
+                "confidence_required": debug.get("confidence_required"),
+                "horizon": horizon_bucket(remaining)})
+    # Strategy D: fade an overextended projection (|z| >= FADE_Z_MIN),
+    # trading opposite to the stretched direction; vol-gated.
+    z = debug.get("z")
+    if vol_ok and z is not None and abs(z) >= FADE_Z_MIN and remaining >= 30:
+        stretched_up = z > 0
+        side = "NO" if stretched_up else "YES"
+        fair = (1.0 - fair_up) if stretched_up else fair_up
+        paid = (1.0 - bid) if stretched_up and bid is not None else \
+            (ask if (not stretched_up) and ask is not None else None)
+        if paid is not None:
+            edge = fair - paid
+            sized = size_for_target(paid, theta, target_usd=target_usd)
+            if sized:
+                contracts, stake = sized
+                signals.append({
+                    "strategy": "D_fade", "side": side, "paid_price": paid,
+                    "fair_prob": fair, "edge": edge,
+                    "contracts": contracts, "gross_stake": stake,
+                    "theta_gross": theta, "target_profit_usd": target_usd,
+                    "confidence": debug.get("confidence"),
+                    "confidence_required": debug.get("confidence_required"),
+                    "horizon": horizon_bucket(remaining),
+                    "fade_of_z": round(z, 2),
+                    "fade_edge": round(edge, 4)})
     return signals, debug
 
 
@@ -752,6 +907,16 @@ def build_profile(market_slug, start, ptb, settle, candles, snaps, verdict):
         if proj_lock is not None and settle is not None else None,
         "verdict_action": verdict.get("action"),
     }
+
+
+def series_vol(candles, n=120):
+    """Volatility proxy from candle closes: stdev of the last n consecutive
+    close-to-close diffs. 0.0 when there are fewer than two diffs."""
+    closes = [float(c["close"]) for c in candles if c.get("close") is not None][-n:]
+    diffs = [closes[i + 1] - closes[i] for i in range(len(closes) - 1)]
+    if len(diffs) < 2:
+        return 0.0
+    return statistics.pstdev(diffs)
 
 
 def horizon_bucket(remaining_s):
@@ -992,6 +1157,11 @@ def report():
         b = learned["fair_buckets"][k]
         print(f"  fair bucket {int(k)*10}-{int(k)*10+10}%: n={b['n']} "
               f"model {b['avg_fair']*100:.0f}% -> empirical UP {b['empirical_up']*100:.0f}%")
+    ds = deployment_status()
+    print(f"forward-test: stage={ds['stage']} resolved={ds['paper_trades_resolved']} "
+          f"win_rate={ds['paper_win_rate']} net_pnl=${ds['paper_net_pnl_after_rebate']} "
+          f"latency_avg_ms={ds['latency_ms_avg']} latency_p95_ms={ds['latency_ms_p95']} "
+          f"ready_for_micro_live={ds['ready_for_micro_live']}")
 
 
 def run_once():
@@ -1044,11 +1214,11 @@ def run_loop(max_windows=None):
             if max_windows and windows_done > max_windows:
                 return
         try:
-            market = fetch_market(start)
+            market = timed_call("fetch_market", fetch_market, start)
             if market and market.get("status") == "MARKET_STATUS_OPEN":
                 now = int(time.time())
-                bid, ask = get_bid_ask(market)
-                candles = fetch_brti_candles(start - 180, now)
+                bid, ask = timed_call("get_bid_ask", get_bid_ask, market)
+                candles = timed_call("fetch_candles", fetch_brti_candles, start - 180, now)
                 signals, debug = evaluate_window(start, market, bid, ask, candles, now,
                                                  learned=learned)
                 if debug.get("fair_up") is not None:
@@ -1152,10 +1322,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--once", action="store_true", help="evaluate current window once and exit")
     ap.add_argument("--report", action="store_true", help="summarise paper-trading P&L")
+    ap.add_argument("--forward-test", action="store_true",
+                    help="show paper forward-test / micro-live readiness status")
     ap.add_argument("--max-windows", type=int, default=None)
     a = ap.parse_args()
     if a.report:
         report()
+    elif a.forward_test:
+        print(json.dumps(deployment_status(), indent=2))
     elif a.once:
         run_once()
     else:

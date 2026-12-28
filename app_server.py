@@ -302,6 +302,7 @@ def status_snapshot(force=False):
         data["verdicts"] = verdict_summary()
         data["calibration"] = calibration_summary()
         data["learning"] = learning_summary()
+        data["deployment"] = bot.deployment_status()
         cur = data.get("live") or {}
         slug = cur.get("market_slug")
         recent = data["verdicts"]["recent"]
@@ -410,7 +411,8 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/api/report":
             return self._json({**paper_summary(), "verdicts": verdict_summary(),
                                "calibration": calibration_summary(),
-                               "learning": learning_summary()})
+                               "learning": learning_summary(),
+                               "deployment": bot.deployment_status()})
         if path == "/api/health":
             return self._json({"ok": True, "bot": bot_state()})
         if path in ("/", ""):

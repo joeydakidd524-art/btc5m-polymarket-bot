@@ -126,7 +126,7 @@
   <canvas id="chart" aria-label="Exact 5-minute BRTI chart vs price to beat"></canvas>
   <p class="note">Full 5-minute BRTI chart (1-second). Orange dashed = price to beat · shaded = settlement minute (last 60 ticks decide payout) · dashed grey = projected settlement. The bot can trade any time in the window when confidence is historically backed.</p>
 
-  <div class="signal wait" id="signalBox" aria-live="polite">Watching for an edge… strategy A needs ≥8¢ over the ask after fees; strategy B logs cheap YES ≤40¢.</div>
+  <div class="signal wait" id="signalBox" aria-live="polite">Watching for an edge… A needs ≥8¢ edge after fees; B logs cheap YES ≤40¢; C logs cheap NO ≤40¢; D fades |z|≥2; F skips when vol is out of band.</div>
 </section>
 
 <section class="card" aria-label="Signal history">
@@ -410,7 +410,7 @@ function render(d){
     if (live.signals && live.signals.length){
       const s = live.signals[0];
       sb.className = "signal buy";
-      sb.innerHTML = `<b>Paper signal:</b> buy ${s.side} @ ${fmt2(s.paid_price)} · fair ${(s.fair_prob*100).toFixed(0)}% · edge ${s.edge>=0?"+":"−"}${fmt2(Math.abs(s.edge*100))}¢ · ${fmt2(s.contracts)} contracts (${fmt$(s.gross_stake)} stake) — strategy ${s.strategy.startsWith("A")?"A projection":"B cheap YES"}.`;
+      sb.innerHTML = `<b>Paper signal:</b> buy ${s.side} @ ${fmt2(s.paid_price)} · fair ${(s.fair_prob*100).toFixed(0)}% · edge ${s.edge>=0?"+":"−"}${fmt2(Math.abs(s.edge*100))}¢ · ${fmt2(s.contracts)} contracts (${fmt$(s.gross_stake)} stake) — strategy ${s.strategy.replace(/_/g," ")}.`;
     } else {
       sb.className = "signal wait";
       sb.textContent = rem > 130
@@ -442,7 +442,7 @@ function render(d){
   }
 
   const per = paper.per_strategy || {};
-  const names = {A_projection:["A · Projection","last 130s, settlement math"], B_cheap_yes:["B · Cheap YES","ask ≤ 40¢ rule"]};
+  const names = {A_projection:["A · Projection","last 130s, settlement math"], B_cheap_yes:["B · Cheap YES","ask ≤ 40¢ rule"], C_cheap_no:["C · Cheap NO","NO paid ≤ 40¢"], D_fade:["D · Fade","fade when |z| ≥ 2.0"], F_vol_gate:["F · Vol gate","skip when vol out of band"]};
   $("stratList").innerHTML = Object.keys(names).map(k => {
     const s = per[k];
     if (!s) return `<div class="strat"><div><div class="nm">${names[k][0]}</div><div class="ds">${names[k][1]}</div></div><div class="amt"><b>—</b><span class="s">no trades yet</span></div></div>`;
@@ -459,7 +459,7 @@ function render(d){
     const win = t.outcome === "won", pnl = t.pnl_net_of_rebate;
     return `<div class="trade"><span class="tag ${win?"win":"loss"}">${win?"WIN":"LOSS"}</span>
       <span><b>${t.side}</b> @ ${fmt2(t.paid_price)} · ${fmt2(t.contracts)} contracts</span>
-      <span class="r ${pnl>=0?"up":"down"}"><b>${pnl>=0?"+":"−"}${fmt$(Math.abs(pnl)).slice(1)}</b><span class="s mut" style="display:block;font-size:11px">${(t.strategy||"").startsWith("A")?"A":"B"} · stake ${fmt$(t.contracts*t.paid_price)}</span></span></div>`;
+      <span class="r ${pnl>=0?"up":"down"}"><b>${pnl>=0?"+":"−"}${fmt$(Math.abs(pnl)).slice(1)}</b><span class="s mut" style="display:block;font-size:11px">${(t.strategy||"").replace(/_/g," ")} · stake ${fmt$(t.contracts*t.paid_price)}</span></span></div>`;
   }).join("");
 
   renderLearning(d);
@@ -485,9 +485,15 @@ function render(d){
 function renderLearning(d){
   const el = $("learnList"); if (!el) return;
   const L = d.learning || {}, st = L.state || {}, pr = L.profiles || {}, cal = L.calibration || {};
+  const dep = d.deployment || {};
   const rows = [];
   const row = (nm, ds, right, sub) => rows.push(
     `<div class="strat"><div><div class="nm">${nm}</div><div class="ds">${ds}</div></div><div class="amt"><b>${right}</b>${sub?`<span class="s">${sub}</span>`:""}</div></div>`);
+  if (dep.stage){
+    const wr = dep.paper_win_rate!=null ? (dep.paper_win_rate*100).toFixed(0)+'%' : '—';
+    row("Forward-test stage", `${dep.stage} · ${dep.paper_trades_resolved||0} resolved / ${dep.paper_trades_total||0} trades · P&L $${Number(dep.paper_net_pnl_after_rebate||0).toFixed(2)}`, wr, dep.ready_for_micro_live ? "micro-live checklist: data-ready (operator only)" : "paper only");
+    row("API / execution health", `latency avg ${dep.latency_ms_avg ?? "—"}ms · p95 ${dep.latency_ms_p95 ?? "—"}ms · ok ${dep.latency_ok_rate!=null ? (dep.latency_ok_rate*100).toFixed(0)+'%' : '—'}`, String(dep.latency_samples||0), "latency samples");
+  }
 
   row("Windows profiled", `${pr.windows||0} settled 5m windows recorded`, String(pr.windows||0), "grows every window");
   row("Sigma self-correction",
