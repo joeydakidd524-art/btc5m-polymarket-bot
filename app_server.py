@@ -68,6 +68,24 @@ def pid_alive(pid):
         return False
 
 
+_RISK_CACHE = {"ts": 0.0, "data": None}
+_RISK_LOCK = threading.Lock()
+
+def _kill_switch_cached(ttl=5.0):
+    now = time.time()
+    with _RISK_LOCK:
+        if _RISK_CACHE["data"] is not None and now - _RISK_CACHE["ts"] < ttl:
+            return _RISK_CACHE["data"]
+    try:
+        ks = bot.kill_switch_reason()
+    except Exception:
+        ks = {"triggered": False, "reason": None}
+    with _RISK_LOCK:
+        _RISK_CACHE["data"] = ks
+        _RISK_CACHE["ts"] = now
+    return ks
+
+
 def bot_state():
     pid = None
     if PID_FILE.exists():
@@ -76,11 +94,7 @@ def bot_state():
         except (ValueError, OSError):
             pid = None
     running = bool(pid and pid_alive(pid))
-    ks = None
-    try:
-        ks = bot.kill_switch_reason()
-    except Exception:
-        ks = {"triggered": False, "reason": None}
+    ks = _kill_switch_cached()
     return {"running": running, "pid": pid if running else None,
             "stopped_by_kill_switch": bot.STOP_FILE.exists(),
             "kill_switch": ks}
@@ -279,16 +293,31 @@ _WHALE_EMPTY = {
 
 def _compute_whale_watch():
     now = time.time()
-    trades = bot.fetch_binance_trades(limit=200, timeout=5)
+    trades = []
+    depth = None
+    futures_taker = None
+    def _trades():
+        nonlocal trades
+        try:
+            trades = bot.fetch_binance_trades(limit=200, timeout=3)
+        except Exception:
+            trades = []
+    def _depth():
+        nonlocal depth
+        try:
+            depth = bot.fetch_binance_depth(limit=100, timeout=3)
+        except Exception:
+            depth = None
+    def _fut():
+        nonlocal futures_taker
+        try:
+            futures_taker = bot.fetch_futures_taker_ratio(period="5m", timeout=3)
+        except Exception:
+            futures_taker = None
+    ths = [threading.Thread(target=fn, daemon=True) for fn in (_trades,_depth,_fut)]
+    for t in ths: t.start()
+    for t in ths: t.join(timeout=3.5)
     flow = bot.whale_flow_summary(trades)
-    try:
-        depth = bot.fetch_binance_depth(limit=100, timeout=5)
-    except Exception:
-        depth = None
-    try:
-        futures_taker = bot.fetch_futures_taker_ratio(period="5m", timeout=5)
-    except Exception:
-        futures_taker = None
     alert = None
     buy_pct = flow.get("buy_pct", 50.0)
     whales = flow.get("whales") or []

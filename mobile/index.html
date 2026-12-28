@@ -892,8 +892,8 @@ document.addEventListener("visibilitychange", ()=>{
   else resume();
 });
 document.addEventListener("resume", resume);
-window.addEventListener("pageshow", e => { if (e.persisted) resume(); else refresh(true); });
-window.addEventListener("focus", ()=>{ if (Date.now() - lastPollAt > 1500) refresh(true); });
+window.addEventListener("pageshow", e => { if (e.persisted) resume(); });
+window.addEventListener("focus", ()=>{ if (Date.now() - lastPollAt > 1500) refresh(false); });
 window.addEventListener("online", resume);
 
 function initSectionReorder(){
