@@ -161,6 +161,11 @@
     <div class="stat"><div class="k">Futures taker (5m)</div><div class="v" id="whaleTakerFut">—</div></div>
   </div>
   <div id="whaleAlert" class="signal wait" style="margin-top:12px">No whale alert right now.</div>
+  <div class="grid" id="moveContext" style="margin-top:12px">
+    <div class="stat"><div class="k">5m range / cascade risk</div><div class="v" id="ctxMove">—</div></div>
+    <div class="stat"><div class="k">Liquidity timing</div><div class="v" id="ctxTiming">—</div></div>
+  </div>
+  <p class="note" id="ctxNote" style="margin-top:8px"></p>
   <div id="whaleList" style="margin-top:10px"><p class="note">Loading recent trades…</p></div>
   <div id="whaleLargest" style="margin-top:10px"></div>
 </section>
@@ -600,6 +605,31 @@ function renderWhaleWatch(d){
           return `<div class="trade"><span class="tag ${x.side==="buy"?"win":"loss"}">${side}</span><span>${fmt$(x.quote_usd||0)} · ${x.qty} BTC</span><span class="r ${cls}">${fmt2(x.price)}</span></div>`;
         }).join("");
     }
+  }
+
+  const ctx = (d && d.market_context) || {};
+  const move = ctx.cascade_risk || {};
+  const timing = ctx.timing || {};
+  const moveEl = $("ctxMove");
+  if (moveEl){
+    const pct = move.move_pct;
+    moveEl.textContent = pct != null ? `${pct.toFixed(2)}% range (${move.risk||"unknown"})` : "—";
+    moveEl.className = "v " + (move.risk==="high"?"down":move.risk==="medium"?"":"up");
+  }
+  const tEl = $("ctxTiming");
+  if (tEl){
+    tEl.textContent = timing.session ? `${timing.session} (${timing.liquidity||""})` : "—";
+    tEl.className = "v " + (timing.liquidity==="thin"?"down":timing.liquidity==="thicker"?"up":"");
+  }
+  const cn = $("ctxNote");
+  if (cn){
+    const parts = [];
+    if (move.note) parts.push(move.note);
+    if (timing.note) parts.push(timing.note);
+    const ob = ctx.order_book || w.depth || {};
+    if (ob.near_usd_0_5pct != null) parts.push(`Depth within ±0.5% of mid: ${fmt$(ob.near_usd_0_5pct)} (±1%: ${fmt$(ob.near_usd_1pct||0)}). ${ob.depth_note||""}`);
+    if (ctx.inflow_note) parts.push(ctx.inflow_note);
+    cn.textContent = parts.join(" ");
   }
 }
 

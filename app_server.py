@@ -269,7 +269,7 @@ def whale_watch(force=False):
             return _WHALE_CACHE["data"]
     trades = bot.fetch_binance_trades(limit=200)
     flow = bot.whale_flow_summary(trades)
-    depth = bot.fetch_binance_depth(limit=20)
+    depth = bot.fetch_binance_depth(limit=100)
     futures_taker = bot.fetch_futures_taker_ratio(period="5m")
     # simple alert the bot/UI can use
     alert = None
@@ -398,6 +398,18 @@ def _compute_snapshot():
     data["learning"] = learning_summary()
     data["data_coverage"] = data_coverage()
     data["whales"] = whale_watch()
+    live = data.get("live") or {}
+    series = live.get("series") or []
+    data["market_context"] = {
+        "timing": bot.liquidity_timing_context(),
+        "cascade_risk": bot.move_cascade_risk(series),
+        "order_book": (data.get("whales") or {}).get("depth"),
+        "aggressive_taker": {
+            "spot_buy_pct": (data.get("whales") or {}).get("buy_pct"),
+            "futures_5m": (data.get("whales") or {}).get("futures_taker"),
+        },
+        "inflow_note": "Exchange inflow signaling (large deposits to exchanges) can front-run sell pressure; no free real-time Whale Alert feed connected.",
+    }
     data["deployment"] = bot.deployment_status()
     cur = data.get("live") or {}
     slug = cur.get("market_slug")

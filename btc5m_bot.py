@@ -205,8 +205,8 @@ def whale_flow_summary(trades, whale_mult=3.0):
     }
 
 
-def fetch_binance_depth(symbol="BTCUSDT", limit=20, timeout=10):
-    """Top-of-book depth snapshot (public). Used for bid/ask imbalance context."""
+def fetch_binance_depth(symbol="BTCUSDT", limit=100, timeout=10):
+    """Order book depth snapshot (public). Measures liquidity near mid-price."""
     url = f"{BINANCE_DATA_BASE}/api/v3/depth?symbol={symbol}&limit={limit}"
     try:
         data = http_get_json(url, timeout=timeout)
@@ -215,18 +215,48 @@ def fetch_binance_depth(symbol="BTCUSDT", limit=20, timeout=10):
     bids = data.get("bids") or []
     asks = data.get("asks") or []
     try:
+        best_bid = float(bids[0][0]) if bids else 0.0
+        best_ask = float(asks[0][0]) if asks else 0.0
+        mid = (best_bid + best_ask) / 2 if (best_bid and best_ask) else (best_bid or best_ask)
         bid_qty = sum(float(x[1]) for x in bids)
         ask_qty = sum(float(x[1]) for x in asks)
         bid_usd = sum(float(x[0]) * float(x[1]) for x in bids)
         ask_usd = sum(float(x[0]) * float(x[1]) for x in asks)
+        def within(side_rows, pct):
+            if not mid: return 0.0
+            total = 0.0
+            for p, q in side_rows:
+                p = float(p); q = float(q)
+                dist = abs(p - mid) / mid
+                if dist <= pct:
+                    total += p * q
+            return total
+        bid_usd_05 = within(bids, 0.005)
+        ask_usd_05 = within(asks, 0.005)
+        bid_usd_10 = within(bids, 0.01)
+        ask_usd_10 = within(asks, 0.01)
     except (TypeError, ValueError, IndexError):
         return None
     total = bid_qty + ask_qty
+    near_usd_05 = bid_usd_05 + ask_usd_05
+    near_usd_10 = bid_usd_10 + ask_usd_10
+    # simple thin-book context (heuristic; not a guarantee)
+    if near_usd_05 < 500_000:
+        depth_note = "thin near price (small orders can move price more)"
+    elif near_usd_05 < 2_000_000:
+        depth_note = "moderate liquidity near price"
+    else:
+        depth_note = "thick liquidity near price (moves harder to push)"
     return {
+        "mid": round(mid, 2),
         "bid_qty": round(bid_qty, 4), "ask_qty": round(ask_qty, 4),
         "bid_usd": round(bid_usd, 2), "ask_usd": round(ask_usd, 2),
+        "bid_usd_0_5pct": round(bid_usd_05, 2), "ask_usd_0_5pct": round(ask_usd_05, 2),
+        "bid_usd_1pct": round(bid_usd_10, 2), "ask_usd_1pct": round(ask_usd_10, 2),
+        "near_usd_0_5pct": round(near_usd_05, 2), "near_usd_1pct": round(near_usd_10, 2),
         "bid_pct": round((bid_qty / total * 100), 1) if total else 50.0,
         "imbalance": "bids stronger" if bid_qty > ask_qty * 1.2 else ("asks stronger" if ask_qty > bid_qty * 1.2 else "balanced"),
+        "depth_note": depth_note,
         "levels": len(bids),
     }
 
@@ -252,6 +282,67 @@ def fetch_futures_taker_ratio(symbol="BTCUSDT", period="5m", timeout=10):
         "sell_vol": float(row.get("sellVol", 0) or 0),
         "period": period,
         "bias": "aggressive buys" if ratio >= 1.05 else ("aggressive sells" if ratio <= 0.95 else "balanced"),
+    }
+
+
+def liquidity_timing_context(now_ts=None):
+    """Rough liquidity timing context (heuristic). Thin books amplify moves."""
+    now = time.gmtime(now_ts or time.time())
+    weekday = now.tm_wday  # Mon=0..Sun=6
+    hour = now.tm_hour
+    is_weekend = weekday >= 5
+    # US market hours roughly 13:30-20:00 UTC (9:30am-4pm ET), thicker liquidity
+    us_hours = 13 <= hour < 20
+    if is_weekend:
+        return {"session": "weekend", "liquidity": "thin", "note": "Weekend/thin liquidity: same order size can move price more."}
+    if us_hours:
+        return {"session": "US market hours", "liquidity": "thicker", "note": "US hours: usually thicker liquidity, but large orders can still move price."}
+    return {"session": "off-hours", "liquidity": "medium", "note": "Off-hours: liquidity can be thinner than US session."}
+
+
+def move_cascade_risk(series, window_seconds=300):
+    """Estimate 5m move/cascade risk from recent price series."""
+    if not series or len(series) < 2:
+        return {"move_pct": None, "risk": "unknown", "note": "Not enough price data."}
+    # series items may be dicts with c/price or tuples
+    prices = []
+    for p in series:
+        if isinstance(p, dict):
+            v = p.get("c") if p.get("c") is not None else p.get("price")
+        else:
+            try:
+                v = p[1]
+            except Exception:
+                v = None
+        if v is None:
+            continue
+        try:
+            prices.append(float(v))
+        except (TypeError, ValueError):
+            pass
+    if len(prices) < 2:
+        return {"move_pct": None, "risk": "unknown", "note": "Not enough price data."}
+    lo, hi = min(prices), max(prices)
+    last = prices[-1]
+    mid = (lo + hi) / 2 if (lo + hi) else last
+    move_pct = ((hi - lo) / mid * 100) if mid else 0.0
+    down_from_high = ((last - hi) / hi * 100) if hi else 0.0
+    up_from_low = ((last - lo) / lo * 100) if lo else 0.0
+    if move_pct >= 1.5:
+        risk = "high"
+        note = f"Large 5m range ({move_pct:.2f}%). Watch for liquidation-cascade follow-through."
+    elif move_pct >= 0.7:
+        risk = "medium"
+        note = f"Moderate 5m range ({move_pct:.2f}%). Moves can accelerate if liquidity is thin."
+    else:
+        risk = "low"
+        note = f"Small 5m range ({move_pct:.2f}%)."
+    return {
+        "move_pct": round(move_pct, 3),
+        "down_from_high_pct": round(down_from_high, 3),
+        "up_from_low_pct": round(up_from_low, 3),
+        "risk": risk,
+        "note": note,
     }
 
 
@@ -773,7 +864,43 @@ def first_minute_verdict(feat, start, learned, market_slug, now):
     }
 
 
-def evaluate_window(start, market, bid, ask, candles, now, learned=None):
+def market_risk_context(candles, now=None, whale_flow=None, depth=None):
+    """Context that can amplify 5m moves (used as cautious trading rules)."""
+    timing = liquidity_timing_context(now)
+    cascade = move_cascade_risk(candles)
+    depth = depth or {}
+    near_05 = depth.get("near_usd_0_5pct")
+    thin_book = isinstance(near_05, (int, float)) and near_05 < 500_000
+    moderate_book = isinstance(near_05, (int, float)) and near_05 < 2_000_000
+    taker_buy_pct = (whale_flow or {}).get("buy_pct")
+    fut = ((whale_flow or {}).get("futures_taker") or {})
+    fut_ratio = fut.get("buy_sell_ratio")
+    risk_points = 0
+    reasons = []
+    if cascade.get("risk") == "high":
+        risk_points += 2; reasons.append(f"high 5m range {cascade.get('move_pct')}% (cascade/wick risk)")
+    elif cascade.get("risk") == "medium":
+        risk_points += 1; reasons.append(f"moderate 5m range {cascade.get('move_pct')}%")
+    if timing.get("liquidity") == "thin":
+        risk_points += 1; reasons.append("thin weekend liquidity")
+    elif timing.get("liquidity") == "medium":
+        risk_points += 0.5; reasons.append("off-hours liquidity")
+    if thin_book:
+        risk_points += 1; reasons.append(f"thin order book near price (±0.5% ${near_05:,.0f})")
+    elif moderate_book:
+        risk_points += 0.5; reasons.append("moderate order book near price")
+    # aggressive taker imbalance can create sharp 5m wicks
+    if isinstance(taker_buy_pct, (int, float)) and (taker_buy_pct >= 65 or taker_buy_pct <= 35):
+        risk_points += 1; reasons.append(f"aggressive spot taker imbalance ({taker_buy_pct:.0f}% buys)")
+    if isinstance(fut_ratio, (int, float)) and (fut_ratio >= 1.15 or fut_ratio <= 0.85):
+        risk_points += 1; reasons.append(f"aggressive futures taker ratio ({fut_ratio:.2f})")
+    level = "high" if risk_points >= 3 else "medium" if risk_points >= 1.5 else "low"
+    return {"timing": timing, "cascade": cascade, "depth": depth,
+            "taker_buy_pct": taker_buy_pct, "futures_taker_ratio": fut_ratio,
+            "risk_level": level, "risk_points": risk_points, "reasons": reasons}
+
+
+def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_context=None):
     """Pure-ish decision for one poll. Returns (signals, debug_dict).
 
     learned: optional self-correction state (logs/learned.json) — a slow
@@ -851,6 +978,16 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
             debug[f"edge_{side}"] = round(fair - paid, 4)
         conf, conf_reason = trade_confidence(debug, learned, remaining)
         req = required_confidence(remaining, learned, regime=regime)
+        # Market-move amplification rules (conservative): thin liquidity / big 5m range /
+        # aggressive taker imbalance can create sharp wicks or cascades.
+        ctx = market_context or market_risk_context(candles, now=now)
+        debug["market_risk"] = ctx.get("risk_level")
+        debug["market_risk_points"] = ctx.get("risk_points")
+        debug["market_risk_reasons"] = ctx.get("reasons", [])
+        if ctx.get("risk_level") == "high":
+            req = min(0.95, req + 0.08)
+        elif ctx.get("risk_level") == "medium":
+            req = min(0.95, req + 0.04)
         debug.update({"confidence": conf, "confidence_required": req,
                       "confidence_reason": conf_reason,
                       "horizon": horizon_bucket(remaining),
@@ -862,10 +999,24 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
             if not (edge >= edge_floor and abs(diff) >= min_abs_diff
                     and agree and paid <= 0.85):
                 continue
+            # Avoid chasing when aggressive takers are strongly against this side.
+            taker_buy = ctx.get("taker_buy_pct")
+            fut_ratio = ctx.get("futures_taker_ratio")
+            against = False
+            if isinstance(taker_buy, (int, float)):
+                if side == "YES" and taker_buy <= 35: against = True
+                if side == "NO" and taker_buy >= 65: against = True
+            if isinstance(fut_ratio, (int, float)):
+                if side == "YES" and fut_ratio <= 0.90: against = True
+                if side == "NO" and fut_ratio >= 1.10: against = True
+            if against and ctx.get("risk_level") in ("high", "medium"):
+                debug[f"skip_{side}"] = "aggressive taker flow against side during amplified-move risk"
+                continue
             if conf < req:
-                debug[f"skip_{side}"] = (
-                    f"confidence {conf:.2f} < required {req:.2f} "
-                    f"for {horizon_bucket(remaining)} ({conf_reason})")
+                why = f"confidence {conf:.2f} < required {req:.2f} for {horizon_bucket(remaining)} ({conf_reason})"
+                if ctx.get("reasons"):
+                    why += f"; risk: {', '.join(ctx['reasons'][:2])}"
+                debug[f"skip_{side}"] = why
                 continue
             sized = size_for_target(paid, theta, target_usd=target_usd)
             if sized:
@@ -876,7 +1027,8 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
                     "contracts": contracts, "gross_stake": stake,
                     "theta_gross": theta, "target_profit_usd": target_usd,
                     "confidence": conf, "confidence_required": req,
-                    "horizon": horizon_bucket(remaining)})
+                    "horizon": horizon_bucket(remaining),
+                    "market_risk": ctx.get("risk_level")})
             else:
                 debug[f"skip_{side}"] = f"size_for_target(${target_usd:.2f}) exceeds stake cap"
     else:
@@ -1509,8 +1661,10 @@ def run_loop(max_windows=None):
                 now = int(time.time())
                 bid, ask = timed_call("get_bid_ask", get_bid_ask, market)
                 candles = timed_call("fetch_candles", fetch_brti_candles, start - 180, now)
+                mctx = market_risk_context(candles, now=now, whale_flow=whale_flow,
+                                           depth=(whale_flow or {}).get("depth"))
                 signals, debug = evaluate_window(start, market, bid, ask, candles, now,
-                                                 learned=learned)
+                                                 learned=learned, market_context=mctx)
                 # Whale/flow watch (public BTC spot trades) - informational alert for the bot.
                 if now - last_whale >= 60:
                     try:
@@ -1519,6 +1673,9 @@ def run_loop(max_windows=None):
                         fut = fetch_futures_taker_ratio(period="5m")
                         if fut:
                             whale_flow["futures_taker"] = fut
+                        depth = fetch_binance_depth(limit=100)
+                        if depth:
+                            whale_flow["depth"] = depth
                         last_whale = now
                         bp = whale_flow.get("buy_pct", 50)
                         big = [w for w in (whale_flow.get("whales") or []) if (w.get("quote_usd") or 0) >= 50000]
@@ -1530,6 +1687,8 @@ def run_loop(max_windows=None):
                             print(f"WHALE FLOW {side}: buy flow {bp:.0f}%, net ${whale_flow.get('net_usd',0):+.0f}", flush=True)
                         if fut and fut.get("bias") in ("aggressive buys", "aggressive sells"):
                             print(f"FUTURES TAKER 5m: {fut['bias']} (ratio {fut.get('buy_sell_ratio')})", flush=True)
+                        if depth:
+                            print(f"DEPTH ±0.5%: ${depth.get('near_usd_0_5pct',0):,.0f} ({depth.get('depth_note')})", flush=True)
                     except Exception:
                         pass
                 if whale_flow:
@@ -1540,6 +1699,15 @@ def run_loop(max_windows=None):
                     if ft:
                         debug["futures_taker_ratio"] = ft.get("buy_sell_ratio")
                         debug["futures_taker_bias"] = ft.get("bias")
+                # 5m move / cascade risk context (helps avoid thin-liquidity wicks)
+                try:
+                    cr = move_cascade_risk(candles)
+                    debug["cascade_risk"] = cr.get("risk")
+                    debug["move_pct_5m"] = cr.get("move_pct")
+                    if cr.get("risk") == "high":
+                        print(f"CASCADE RISK HIGH: {cr.get('note')}", flush=True)
+                except Exception:
+                    pass
                 if debug.get("fair_up") is not None:
                     snaps_by_window.setdefault(start, []).append(
                         {"window_start": start, "ts": now,
