@@ -90,6 +90,10 @@
   details.card[open]>summary::after{transform:rotate(90deg)}
   details.card>summary .sub{font-size:10px;color:#8b96ab;font-weight:500}
   .card .inner{margin-top:10px}
+  .dragging{opacity:.55;transform:scale(.98);outline:1px dashed rgba(126,168,255,.7)}
+  .drop-before{box-shadow:0 -3px 0 #4f8df7}
+  .drop-after{box-shadow:0 3px 0 #4f8df7}
+  .reorder-hint{font-size:10px;color:var(--mut);margin:-4px 2px 10px}
   #installBtn{display:none}
   .toast{min-height:20px;font-size:13px;color:var(--warn);margin-top:8px}
   .hide{display:none!important}
@@ -106,8 +110,9 @@
   </div>
   <span id="botPill" class="pill off">BOT OFF</span>
 </header>
+<p class="reorder-hint">Tip: press and hold a section, then drag to move it up or down.</p>
 
-<section class="card" aria-label="Live window and signal">
+<section class="card" aria-label="Live window and signal" data-section-id="live">
   <h2>Current window</h2>
   <div class="count"><span id="countdown">--:--</span> <small>left</small></div>
   <div class="bar"><i id="progress"></i></div>
@@ -135,7 +140,7 @@
   <div class="signal wait" id="signalBox" aria-live="polite">Watching for an edge… Strategy A only trades when confidence and edge are strong enough.</div>
 </section>
 
-<details class="card" open aria-label="Paper results">
+<details class="card" open aria-label="Paper results" data-section-id="results">
   <summary>Paper results &amp; chart calibration <span class="sub">A only</span></summary>
   <div class="inner">
   <div id="stratList"><p class="note">No resolved paper trades yet. Start the bot and let it run across windows.</p></div>
@@ -146,21 +151,21 @@
 
 
 
-<details class="card" aria-label="Signal history">
+<details class="card" aria-label="Signal history" data-section-id="history">
   <summary>Signal history — every window <span class="sub">tap to expand</span></summary>
   <div class="inner">
   <div id="verdictList"><p class="note">No verdicts yet — the bot watches the full 5-minute window and records a confidence-backed verdict (or a no-trade at close) while running.</p></div>
   </div>
 </details>
 
-<details class="card" aria-label="Market learning">
+<details class="card" aria-label="Market learning" data-section-id="learning">
   <summary>Market learning <span class="sub">tap to expand</span></summary>
   <div class="inner">
   <div id="learnList"><p class="note">Profiles build one per resolved window while the bot runs. The self-correction is deliberately slow: sigma correction activates only after 30 lock samples, fair-probability buckets after 50 — no overreacting to noise.</p></div>
   </div>
 </details>
 
-<details class="card" aria-label="Data coverage">
+<details class="card" aria-label="Data coverage" data-section-id="coverage">
   <summary>Data coverage <span class="sub">tap to expand</span></summary>
   <div class="inner">
   <table id="dcTable">
@@ -171,7 +176,7 @@
   </div>
 </details>
 
-<details class="card" aria-label="Whale watch">
+<details class="card" aria-label="Whale watch" data-section-id="whales">
   <summary>Whale watch — big money movement <span class="sub">tap to expand</span></summary>
   <div class="inner">
   <p class="note" id="whaleNote">Watching recent BTC spot trades and order book pressure.</p>
@@ -195,7 +200,7 @@
   </div>
 </details>
 
-<details class="card" aria-label="Paper bot control">
+<details class="card" aria-label="Paper bot control" data-section-id="bot">
   <summary>Paper bot controls <span class="sub">tap to expand</span></summary>
   <div class="inner">
   <div class="btns">
@@ -208,7 +213,7 @@
   </div>
 </details>
 
-<details class="card" aria-label="Settings">
+<details class="card" aria-label="Settings" data-section-id="settings">
   <summary>Settings (read-only) <span class="sub">tap to expand</span></summary>
   <div class="inner">
   <table id="settingsTable"><tbody></tbody></table>
@@ -827,6 +832,87 @@ window.addEventListener("pageshow", e => { if (e.persisted) resume(); else refre
 window.addEventListener("focus", ()=>{ if (Date.now() - lastPollAt > 1500) refresh(true); });
 window.addEventListener("online", resume);
 
+function initSectionReorder(){
+  const key = "btc5m_section_order_v1";
+  const cards = () => Array.from(document.querySelectorAll("[data-section-id]"));
+  const container = () => {
+    const first = document.querySelector("[data-section-id]");
+    return first ? first.parentElement : null;
+  };
+  function applySaved(){
+    const parent = container(); if (!parent) return;
+    let order = [];
+    try { order = JSON.parse(localStorage.getItem(key) || "[]"); } catch(e) { order = []; }
+    if (!Array.isArray(order) || !order.length) return;
+    const map = new Map(cards().map(el => [el.dataset.sectionId, el]));
+    order.forEach(id => { const el = map.get(id); if (el) parent.appendChild(el); });
+    cards().forEach(el => { if (!order.includes(el.dataset.sectionId)) parent.appendChild(el); });
+  }
+  function saveOrder(){
+    try { localStorage.setItem(key, JSON.stringify(cards().map(el => el.dataset.sectionId))); } catch(e){}
+  }
+  applySaved();
+
+  let pressTimer = null, dragEl = null, startY=0, startX=0, pointerId=null, moved=false;
+  function clearPress(){ if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } }
+  function cleanup(){
+    clearPress();
+    if (dragEl){ dragEl.classList.remove("dragging"); dragEl.style.userSelect=""; }
+    cards().forEach(el => el.classList.remove("drop-before","drop-after"));
+    dragEl = null; pointerId = null; moved=false;
+  }
+  function onPointerDown(e){
+    if (e.button != null && e.button !== 0) return;
+    const card = e.target.closest("[data-section-id]");
+    if (!card) return;
+    if (e.target.closest("button,a,input,select,textarea,label,canvas")) return;
+    startY = e.clientY; startX = e.clientX; moved=false;
+    clearPress();
+    pressTimer = setTimeout(() => {
+      dragEl = card; pointerId = e.pointerId;
+      card.classList.add("dragging");
+      card.style.userSelect = "none";
+      if (navigator.vibrate) try { navigator.vibrate(20); } catch(_){}
+    }, 450);
+  }
+  function onPointerMove(e){
+    if (pressTimer && !dragEl){
+      if (Math.abs(e.clientY-startY) > 8 || Math.abs(e.clientX-startX) > 8) clearPress();
+      return;
+    }
+    if (!dragEl || e.pointerId !== pointerId) return;
+    moved = true;
+    e.preventDefault();
+    const els = cards().filter(el => el !== dragEl);
+    let over = null;
+    for (const el of els){
+      const r = el.getBoundingClientRect();
+      if (e.clientY >= r.top && e.clientY <= r.bottom){ over = el; break; }
+    }
+    cards().forEach(el => el.classList.remove("drop-before","drop-after"));
+    if (!over) return;
+    const r = over.getBoundingClientRect();
+    const before = e.clientY < r.top + r.height/2;
+    over.classList.add(before ? "drop-before" : "drop-after");
+    const parent = container();
+    if (!parent) return;
+    if (before) parent.insertBefore(dragEl, over);
+    else parent.insertBefore(dragEl, over.nextSibling);
+  }
+  let suppressClickUntil = 0;
+  function onPointerUp(e){
+    if (dragEl && e.pointerId === pointerId && moved) { saveOrder(); suppressClickUntil = Date.now() + 400; }
+    cleanup();
+  }
+  document.addEventListener("click", (e)=>{ if (Date.now() < suppressClickUntil && e.target.closest("[data-section-id]")) { e.preventDefault(); e.stopPropagation(); } }, true);
+  document.addEventListener("contextmenu", (e)=>{ if (e.target.closest("[data-section-id]")) e.preventDefault(); });
+  document.addEventListener("pointerdown", onPointerDown, {passive:true});
+  document.addEventListener("pointermove", onPointerMove, {passive:false});
+  document.addEventListener("pointerup", onPointerUp, {passive:true});
+  document.addEventListener("pointercancel", cleanup, {passive:true});
+}
+
+initSectionReorder();
 connectStream();
 refresh(true);
 </script>
