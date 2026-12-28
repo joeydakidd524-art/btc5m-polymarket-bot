@@ -52,6 +52,13 @@ LOG_DIR = BASE / "logs"
 STOP_FILE = BASE / "STOP"
 GATEWAY = "https://gateway.polymarket.us/v1"
 
+# Optional local .env (never commit secrets). Existing env vars win.
+try:
+    from env_file import load_env_file as _load_env_file
+    _load_env_file(BASE / ".env")
+except Exception:
+    pass
+
 # Risk kill switch (paper safety / discipline)
 PAPER_BANKROLL_USD = float(os.environ.get("PAPER_BANKROLL_USD", "100"))
 MAX_DAILY_LOSS_USD = float(os.environ.get("MAX_DAILY_LOSS_USD", "10"))

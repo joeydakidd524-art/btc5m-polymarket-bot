@@ -11,6 +11,43 @@ Dry-run by default. This code has never placed a live order.
 
 The live page shows charts/numbers from that hosted server. (Free Render services may sleep when idle; first open can take ~30-60s.)
 
+## Connect Polymarket API key on Render (real trading) — step by step
+
+> **Safety first**
+> - Use a **trade-only** Polymarket API key with **withdrawals disabled**.
+> - Never put the secret in GitHub, `render.yaml`, the APK, or the app UI.
+> - If a secret was shared in chat/screenshots, **revoke/rotate it first**.
+> - Live mode places **real-money** orders. Start small.
+
+### Step by step (Render)
+1. Go to **https://dashboard.render.com** and log in.
+2. Click your service name: **btc5m-polymarket-bot**.
+3. In the left menu, click **Environment**.
+4. Click **Add Environment Variable** (or **Edit**) and add these one by one:
+
+   | Key | Value |
+   |---|---|
+   | `POLYMARKET_KEY_ID` | your Polymarket API key id |
+   | `POLYMARKET_SECRET_KEY` | your Polymarket secret (keep private) |
+   | `POLYMARKET_LIVE_TRADING` | `1` (enables real orders) |
+   | `POLYMARKET_MICRO_LIVE_CONFIRMED` | `1` (required safety confirmation) |
+   | `POLYMARKET_MICRO_LIVE_MAX_STAKE_USD` | `5` (recommended cap) |
+   | `POLYMARKET_MICRO_LIVE_MAX_TRADES` | `100` (recommended cap) |
+
+5. Click **Save Changes**. Render will redeploy the service.
+6. Wait until deploy status is **Live**.
+7. Open your app URL (example: `https://btc5m-polymarket-bot.onrender.com`).
+8. Open **Settings** in the app and confirm it shows:
+   - `Polymarket API key: Configured (hidden)`
+   - `Live trading: ENABLED (real orders)`
+9. Press the top-right bot button to turn the bot **ON**.
+
+### Important
+- The app never shows your secret. It only shows "configured/not configured".
+- To go back to paper-only: set `POLYMARKET_LIVE_TRADING` to `0` (or remove it) and redeploy.
+- The bot/server must be restarted/redeployed after env var changes (Render redeploy does this).
+- For local use, copy `.env.example` to `.env`, fill values, run `pip install polymarket-us`, then start `python3 app_server.py`. (`.env` is gitignored.)
+
 ## Extracted facts (docs.polymarket.us, verified live 2026-12-28)
 
 | Item | Value |

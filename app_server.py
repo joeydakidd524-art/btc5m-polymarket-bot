@@ -30,6 +30,8 @@ LOGS = BASE / "logs"
 PID_FILE = LOGS / "bot.pid"
 BOT_OUT = LOGS / "bot.out"
 sys.path.insert(0, str(BASE))
+from env_file import load_env_file
+load_env_file(BASE / ".env")
 import btc5m_bot as bot  # noqa: E402
 
 PORT = int(os.environ.get("PORT", os.environ.get("BOT_APP_PORT", "8765")))
@@ -509,6 +511,9 @@ def _compute_snapshot():
                 "max_daily_loss_usd": bot.MAX_DAILY_LOSS_USD,
                 "max_drawdown_pct": bot.MAX_DRAWDOWN_PCT,
                 "paper_bankroll_usd": bot.PAPER_BANKROLL_USD,
+                "live_trading_enabled": os.environ.get("POLYMARKET_LIVE_TRADING") == "1",
+                "micro_live_confirmed": os.environ.get("POLYMARKET_MICRO_LIVE_CONFIRMED") == "1",
+                "api_key_configured": bool(os.environ.get("POLYMARKET_KEY_ID")) and bool(os.environ.get("POLYMARKET_SECRET_KEY")),
             }}
     try:
         data["live"] = live_snapshot()

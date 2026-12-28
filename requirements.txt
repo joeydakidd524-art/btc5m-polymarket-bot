@@ -1,1 +1,2 @@
-# No external Python dependencies (stdlib only).
+# Stdlib-only for paper mode. SDK needed only for real live trading.
+polymarket-us>=0.1.0

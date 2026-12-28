@@ -594,6 +594,8 @@ function render(d){
       + " (" + (s.fee_rebate_mode || "—") + ")"
       + " · keep " + (s.fee_rebate_keep != null ? (s.fee_rebate_keep*100).toFixed(0) + "%" : "—")],
     ["Learned sigma ×", s.sigma_multiplier ? "×" + Number(s.sigma_multiplier).toFixed(2) : "×1.00 (learning)"],
+    ["Polymarket API key", s.api_key_configured ? "Configured (hidden)" : "Not configured (paper only)"],
+    ["Live trading", s.live_trading_enabled ? (s.micro_live_confirmed ? "ENABLED (real orders)" : "Flag on but not confirmed") : "Off (paper only)"],
   ];
   $("settingsTable").querySelector("tbody").innerHTML =
     rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join("");
