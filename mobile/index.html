@@ -118,7 +118,7 @@
 
   <div class="grid">
     <div class="stat"><div class="k">Projected settlement</div><div class="v" id="projSettle">—</div></div>
-    <div class="stat"><div class="k">Fair chance ↑ Up</div><div class="v" id="fairUp">—</div></div>
+    <div class="stat"><div class="k">Chance price goes Up</div><div class="v" id="fairUp">—</div></div>
     <div class="stat"><div class="k">Best bid (YES)</div><div class="v" id="bidYes">—</div></div>
     <div class="stat"><div class="k">Best ask (YES)</div><div class="v" id="askYes">—</div></div>
   </div>
@@ -187,6 +187,16 @@
 
 <script>
 const $ = id => document.getElementById(id);
+const ET_ZONE = "America/New_York";
+const fmtET = (ts, opts={}) => new Date(ts*1000).toLocaleTimeString("en-US", {timeZone:ET_ZONE, hour:"numeric", minute:"2-digit", ...opts});
+const fmtETClock = ts => new Date(ts*1000).toLocaleTimeString("en-US", {timeZone:ET_ZONE, hour:"numeric", minute:"2-digit", second:"2-digit", hour12:true});
+const fmtETShort = ts => new Date(ts*1000).toLocaleTimeString("en-US", {timeZone:ET_ZONE, hour:"numeric", minute:"2-digit", hour12:true});
+function fmtTsET(ts){
+  if (!ts) return "";
+  const d = new Date(ts);
+  if (isNaN(d)) return (ts||"").slice(11,19) + " UTC";
+  return d.toLocaleTimeString("en-US", {timeZone:ET_ZONE, hour:"numeric", minute:"2-digit", second:"2-digit", hour12:true});
+}
 // Web/PWA: same-origin API. Android APK: shell is file://, API is the local server.
 const API_BASE = location.protocol === "file:" ? "http://127.0.0.1:8765" : "";
 const fmt$ = (v, d=2) => v == null ? "—" : "$" + Number(v).toLocaleString(undefined,{minimumFractionDigits:d, maximumFractionDigits:d});
@@ -281,8 +291,8 @@ function drawChart(live){
 
   // Time labels
   ctx.fillStyle = "#8b96ab"; ctx.font = "600 10px system-ui";
-  const hm = t => new Date(t*1000).toISOString().slice(11,16);
-  ctx.fillText(hm(x0) + " UTC", padL, ch-5);
+  const hm = t => new Date(t*1000).toLocaleTimeString("en-US", {timeZone:ET_ZONE, hour:"numeric", minute:"2-digit", hour12:true});
+  ctx.fillText(hm(x0) + " ET", padL, ch-5);
   ctx.fillText(hm(x1), padL+iw-42, ch-5);
 }
 
@@ -303,9 +313,9 @@ function maybeNotify(v){
   const age = Date.now()/1000 - (Date.parse(v.ts || "")/1000 || 0);
   if (age > 180) return; // don't buzz for stale signals on first load
   const trade = v.action !== "NO_TRADE";
-  const title = trade ? `BTC 5m signal: ${v.action}` : "BTC 5m: NO TRADE";
+  const title = trade ? `BTC 5m signal: ${v.action === "BUY_UP" ? "Buy Up" : "Buy Down"}` : "BTC 5m: No trade";
   const body = trade
-    ? `${v.side} @ ${fmt2(v.paid_price)} · fair ${(v.fair_prob*100).toFixed(0)}% · stake ${fmt$(v.gross_stake)} (targets $1)`
+    ? `${v.side === "YES" ? "Up" : "Down"} at price ${fmt2(v.paid_price)} · ${(v.fair_prob*100).toFixed(0)}% chance · ${fmt$(v.gross_stake)} at risk (targets $1)`
     : v.reason;
   sendNotification(title, body);
 }
@@ -315,32 +325,32 @@ function renderVerdict(live){
   const v = live.verdict;
   if (!v){
     box.className = "verdict wait"; act.className = "vaction skip";
-    act.textContent = "LEARNING FULL 5m WINDOW";
-    det.textContent = "No time lock. The bot watches the full 5-minute chart and only takes a paper trade when confidence is backed by historical self-learning data.";
+    act.textContent = "Watching the 5-minute window";
+    det.textContent = "No rush. The bot watches the full 5-minute chart and only suggests a paper trade when the signal is strong enough.";
     grid.classList.add("hide"); return;
   }
   maybeNotify(v);
   if (v.action === "NO_TRADE"){
     box.className = "verdict wait"; act.className = "vaction skip";
-    act.textContent = "✕ NO TRADE";
-    det.textContent = v.reason + (v.fair_up != null ? ` Fair Up chance ${fmt2(v.fair_up*100)}%.` : "");
+    act.textContent = "✕ No trade";
+    det.textContent = v.reason + (v.fair_up != null ? ` Up chance right now: ${(v.fair_up*100).toFixed(0)}%.` : "");
     grid.classList.add("hide"); return;
   }
   const isUp = v.action === "BUY_UP";
   box.className = "verdict " + (isUp ? "buyup" : "buydn");
   act.className = "vaction " + (isUp ? "up" : "dn");
-  act.textContent = isUp ? "▲ BUY UP (YES)" : "▼ BUY DOWN (NO)";
-  det.textContent = "Paper signal — confidence-backed (no time lock). If trading manually, pay no more than the max price below; sized for a $1 win within the $5 cap."
-    + (v.confidence != null ? ` Confidence ${Number(v.confidence).toFixed(2)} / ${Number(v.confidence_required||0).toFixed(2)} required.` : "")
-    + (v.entry_still_valid === false ? ` Price already ran to ${fmt2(v.paid_at_lock)} — do not chase.` : "");
+  act.textContent = isUp ? "▲ Buy Up" : "▼ Buy Down";
+  det.textContent = "Paper signal (not a real order). If you trade manually, do not pay more than the max price below. Sized for about $1 profit if it wins, within the $5 limit."
+    + (v.confidence != null ? ` Signal strength: ${Number(v.confidence).toFixed(2)} (needs ${Number(v.confidence_required||0).toFixed(2)}).` : "")
+    + (v.entry_still_valid === false ? ` Price already moved to ${fmt2(v.paid_at_lock)} — don’t chase it.` : "");
   grid.classList.remove("hide");
   const cells = [
-    ["Entry (ask paid)", fmt2(v.paid_price)],
-    ["Max pay", fmt2(v.max_paid_price)],
-    ["Fair prob (this side)", (v.fair_prob*100).toFixed(0) + "%"],
+    ["Entry price", fmt2(v.paid_price)],
+    ["Max price to pay", fmt2(v.max_paid_price)],
+    ["Chance (this side)", (v.fair_prob*100).toFixed(0) + "%"],
     ["Edge after fees", "+" + (v.edge*100).toFixed(0) + "¢"],
     ["Confidence", (v.confidence!=null ? Number(v.confidence).toFixed(2) : "—") + " / " + (v.confidence_required!=null ? Number(v.confidence_required).toFixed(2) : "—")],
-    ["Stake for $1 target", fmt$(v.gross_stake)],
+    ["Amount at risk", fmt$(v.gross_stake)],
   ];
   grid.innerHTML = cells.map(c => `<div class="vcell"><div class="k">${c[0]}</div><div class="v">${c[1]}</div></div>`).join("");
 }
@@ -396,8 +406,8 @@ function render(d){
     lastLive = live;
     const expired = live.window_end && nowServer() >= live.window_end;
     $("chart").style.opacity = expired ? ".3" : "1";
-    const t = ts => new Date(ts*1000).toISOString().slice(11,16) + " UTC";
-    $("windowTimes").textContent = t(live.window_start) + " – " + t(live.window_end);
+    const t = ts => fmtETShort(ts);
+    $("windowTimes").textContent = t(live.window_start) + " – " + t(live.window_end) + " ET (New York)";
     $("windowStatus").textContent = expired
       ? "new window…" : (live.status||"").replace("MARKET_STATUS_","");
 
@@ -425,7 +435,7 @@ function render(d){
     if (live.signals && live.signals.length){
       const s = live.signals[0];
       sb.className = "signal buy";
-      sb.innerHTML = `<b>Paper signal:</b> buy ${s.side} @ ${fmt2(s.paid_price)} · fair ${(s.fair_prob*100).toFixed(0)}% · edge ${s.edge>=0?"+":"−"}${fmt2(Math.abs(s.edge*100))}¢ · ${fmt2(s.contracts)} contracts (${fmt$(s.gross_stake)} stake) — strategy ${s.strategy.replace(/_/g," ")}.`;
+      sb.innerHTML = `<b>Paper signal:</b> Buy ${s.side === "YES" ? "Up" : "Down"} at ${fmt2(s.paid_price)} · ${(s.fair_prob*100).toFixed(0)}% chance · edge ${s.edge>=0?"+":"−"}${fmt2(Math.abs(s.edge*100))}¢ · ${fmt$(s.gross_stake)} at risk — ${s.strategy.replace(/_/g," ")}.`;
     } else {
       sb.className = "signal wait";
       sb.textContent = remNow > 130
@@ -442,14 +452,14 @@ function render(d){
       const isTrade = v.action !== "NO_TRADE";
       const tagCls = v.outcome === "won" ? "win" : v.outcome === "lost" ? "loss"
         : v.outcome === "pending" ? "pend" : "skip";
-      const tagTxt = v.action === "BUY_UP" ? "▲UP" : v.action === "BUY_DOWN" ? "▼DN" : "NO TRADE";
+      const tagTxt = v.action === "BUY_UP" ? "▲ Up" : v.action === "BUY_DOWN" ? "▼ Down" : "No trade";
       const mid = isTrade
-        ? `@ ${fmt2(v.paid_price)} · fair ${(v.fair_prob*100).toFixed(0)}% · ${fmt$(v.gross_stake)} stake`
-        : `${v.reason || ""} · would be ${v.would_up ? "▲UP" : "▼DN"}`;
-      const right = v.outcome === "won" ? "WIN" : v.outcome === "lost" ? "LOSS"
-        : v.outcome === "pending" ? "pending…" : "—";
+        ? `price ${fmt2(v.paid_price)} · ${(v.fair_prob*100).toFixed(0)}% chance · ${fmt$(v.gross_stake)} at risk`
+        : `${v.reason || ""} · would have been ${v.would_up ? "Up" : "Down"}`;
+      const right = v.outcome === "won" ? "Win" : v.outcome === "lost" ? "Loss"
+        : v.outcome === "pending" ? "Pending…" : "—";
       return `<div class="trade"><span class="tag ${tagCls}">${tagTxt}</span>
-        <span class="mid">${(v.ts||"").slice(11,19)} UTC · ${mid}</span>
+        <span class="mid">${fmtTsET(v.ts)} ET · ${mid}</span>
         <span class="r">${right}</span></div>`;
     }).join("");
   } else {
@@ -474,7 +484,7 @@ function render(d){
     const win = t.outcome === "won", pnl = t.pnl_net_of_rebate;
     return `<div class="trade"><span class="tag ${win?"win":"loss"}">${win?"WIN":"LOSS"}</span>
       <span><b>${t.side}</b> @ ${fmt2(t.paid_price)} · ${fmt2(t.contracts)} contracts</span>
-      <span class="r ${pnl>=0?"up":"down"}"><b>${pnl>=0?"+":"−"}${fmt$(Math.abs(pnl)).slice(1)}</b><span class="s mut" style="display:block;font-size:11px">${(t.strategy||"").replace(/_/g," ")} · stake ${fmt$(t.contracts*t.paid_price)}</span></span></div>`;
+      <span class="r ${pnl>=0?"up":"down"}"><b>${pnl>=0?"+":"−"}${fmt$(Math.abs(pnl)).slice(1)}</b><span class="s mut" style="display:block;font-size:11px">${(t.strategy||"").replace(/_/g," ")} · at risk ${fmt$(t.contracts*t.paid_price)}</span></span></div>`;
   }).join("");
 
   renderLearning(d);
