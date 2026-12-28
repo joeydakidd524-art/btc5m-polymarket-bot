@@ -514,6 +514,11 @@ def _compute_snapshot():
                 "live_trading_enabled": os.environ.get("POLYMARKET_LIVE_TRADING") == "1",
                 "micro_live_confirmed": os.environ.get("POLYMARKET_MICRO_LIVE_CONFIRMED") == "1",
                 "api_key_configured": bool(os.environ.get("POLYMARKET_KEY_ID")) and bool(os.environ.get("POLYMARKET_SECRET_KEY")),
+                "sweep_enabled": bot.SWEEP_ENABLED,
+                "sweep_max_stake_usd": bot.SWEEP_MAX_STAKE_USD,
+                "sweep_min_true_prob": bot.SWEEP_MIN_TRUE_PROB,
+                "sweep_max_price": bot.SWEEP_MAX_PRICE,
+                "sweep_remaining_s": [bot.SWEEP_MIN_REMAINING_S, bot.SWEEP_MAX_REMAINING_S],
             }}
     try:
         data["live"] = live_snapshot()

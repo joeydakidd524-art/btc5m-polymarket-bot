@@ -73,6 +73,18 @@ MIN_EDGE_HARD_FLOOR = 0.05      # learning can never go below 5c edge after fees
 MIN_EDGE_HARD_CEIL = 0.10       # ...or above 10c
 TARGET_PROFIT_MIN = 0.50        # learned sizing bounds; $5 / 100-contract caps never change
 TARGET_PROFIT_MAX = 2.00
+
+# High-certainty "sweep / loose change" lane (separate from Strategy A $1-target).
+SWEEP_ENABLED = os.environ.get("SWEEP_ENABLED", "1") == "1"
+SWEEP_MAX_STAKE_USD = float(os.environ.get("SWEEP_MAX_STAKE_USD", "2.00"))
+SWEEP_MAX_PRICE = float(os.environ.get("SWEEP_MAX_PRICE", "0.99"))
+SWEEP_MIN_TRUE_PROB = float(os.environ.get("SWEEP_MIN_TRUE_PROB", "0.985"))
+SWEEP_MIN_NET_PROFIT_PER_CONTRACT = float(os.environ.get("SWEEP_MIN_NET_PROFIT_PER_CONTRACT", "0.002"))
+SWEEP_MAX_SPREAD = float(os.environ.get("SWEEP_MAX_SPREAD", "0.03"))
+SWEEP_MIN_REMAINING_S = int(os.environ.get("SWEEP_MIN_REMAINING_S", "10"))
+SWEEP_MAX_REMAINING_S = int(os.environ.get("SWEEP_MAX_REMAINING_S", "90"))
+SWEEP_BUFFER_SIGMA = float(os.environ.get("SWEEP_BUFFER_SIGMA", "2.0"))
+SWEEP_BUFFER_USD = float(os.environ.get("SWEEP_BUFFER_USD", "12.0"))
 # Full-window trading: no fixed "35s only" lock. The bot may evaluate the whole
 # 5-minute chart and take a paper trade any time confidence (backed by historical
 # self-learning data) clears the bar for the remaining time. Early = needs more
@@ -449,6 +461,24 @@ def size_for_target(price_paid, theta_gross, target_usd=TARGET_PROFIT):
     if gross_stake > MAX_STAKE_PER_WINDOW:
         return None
     return contracts, gross_stake
+
+
+def size_for_fixed_stake(price_paid, theta_gross, max_stake_usd):
+    """Fixed-stake sizing for high-certainty sweep trades (loose change).
+    Returns (contracts, gross_stake, net_profit_per_contract) or None."""
+    if price_paid is None or not (0.0 < price_paid < 1.0):
+        return None
+    net_fee = fee_per_contract(price_paid, theta_gross, rebate=True)
+    gross_fee = fee_per_contract(price_paid, theta_gross, rebate=False)
+    win_pc = 1.0 - price_paid - net_fee
+    cost_pc_gross = price_paid + gross_fee
+    if win_pc <= 0 or cost_pc_gross <= 0:
+        return None
+    contracts = min(float(max_stake_usd) / cost_pc_gross, float(MAX_CONTRACTS))
+    gross_stake = contracts * cost_pc_gross
+    if contracts < 0.01 or gross_stake <= 0:
+        return None
+    return contracts, gross_stake, win_pc
 
 
 def sigma_projected(sigma_1s, locked_n, gap_seconds):
@@ -970,6 +1000,94 @@ def market_risk_context(candles, now=None, whale_flow=None, depth=None):
             "risk_level": level, "risk_points": risk_points, "reasons": reasons}
 
 
+def sweep_signals(debug, market, learned=None):
+    """High-certainty 'loose change' sweep (separate from Strategy A $1-target).
+    Only fires when model probability is very high near expiry and price still
+    leaves net profit after fees. Paper/live follow existing global env guards."""
+    if not SWEEP_ENABLED:
+        return []
+    rem = debug.get("remaining_s")
+    if rem is None or rem < SWEEP_MIN_REMAINING_S or rem > SWEEP_MAX_REMAINING_S:
+        return []
+    ptb = debug.get("priceToBeat")
+    fair_up = debug.get("fair_up")
+    ask_yes = debug.get("ask_yes")
+    bid_yes = debug.get("bid_yes")
+    sigma = debug.get("sigma_used") or debug.get("sigma_projected_raw")
+    diff = debug.get("diff_vs_published_ptb")
+    if diff is None:
+        diff = debug.get("diff_vs_series_pre")
+    conf = debug.get("confidence")
+    if ptb is None or fair_up is None or diff is None:
+        return []
+    if conf is not None and conf < 0.95:
+        return []
+    if debug.get("market_risk") == "high":
+        return []
+    theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
+    spread = None
+    if ask_yes is not None and bid_yes is not None:
+        spread = ask_yes - bid_yes
+        if spread > SWEEP_MAX_SPREAD:
+            return []
+    buf = max(SWEEP_BUFFER_USD, SWEEP_BUFFER_SIGMA * float(sigma or 0.0))
+    out = []
+    sides = []
+    if ask_yes is not None:
+        sides.append(("YES", fair_up, ask_yes))
+    if bid_yes is not None:
+        sides.append(("NO", 1.0 - fair_up, 1.0 - bid_yes))
+    for side, true_prob, paid in sides:
+        if paid is None or paid > SWEEP_MAX_PRICE:
+            continue
+        if true_prob < SWEEP_MIN_TRUE_PROB:
+            continue
+        # Direction/buffer must match.
+        if side == "YES":
+            if diff < buf:
+                continue
+            if debug.get("current_brti") is not None and debug["current_brti"] < ptb:
+                continue
+        else:
+            if diff > -buf:
+                continue
+            if debug.get("current_brti") is not None and debug["current_brti"] > ptb:
+                continue
+        sized = size_for_fixed_stake(paid, theta, SWEEP_MAX_STAKE_USD)
+        if not sized:
+            continue
+        contracts, gross_stake, net_profit_pc = sized
+        if net_profit_pc < SWEEP_MIN_NET_PROFIT_PER_CONTRACT:
+            continue
+        expected_net = round(contracts * (true_prob * net_profit_pc - (1.0 - true_prob) * (paid + fee_per_contract(paid, theta, rebate=True))), 4)
+        if expected_net <= 0:
+            continue
+        # Sweep uses its own strict certainty/buffer checks; generic A triggers
+        # (e.g. "too_expensive") are not appropriate for high-prob expiring trades.
+        out.append({
+            "strategy": "A_sweep_high_certainty",
+            "side": side,
+            "paid_price": paid,
+            "fair_prob": true_prob,
+            "edge": round(true_prob - paid, 6),
+            "contracts": contracts,
+            "gross_stake": gross_stake,
+            "theta_gross": theta,
+            "target_profit_usd": None,
+            "net_profit_per_contract": round(net_profit_pc, 6),
+            "expected_net_usd": expected_net,
+            "confidence": conf,
+            "confidence_required": 0.95,
+            "horizon": horizon_bucket(rem),
+            "remaining_s": rem,
+            "market_risk": debug.get("market_risk"),
+            "forced_learning_trade": False,
+            "sweep": True,
+            "sweep_buffer_usd": round(buf, 3),
+        })
+    return out
+
+
 def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_context=None):
     """Pure-ish decision for one poll. Returns (signals, debug_dict).
 
@@ -1143,6 +1261,10 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                       "confidence_reason": conf_reason,
                       "horizon": horizon_bucket(remaining),
                       "regime": regime})
+    try:
+        signals.extend(sweep_signals(debug, market, learned))
+    except Exception:
+        pass
     return signals, debug
 
 
