@@ -84,6 +84,12 @@
   .trade .r{margin-left:auto;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
   .trade .mid{color:var(--mut);font-size:12px;line-height:1.4}
   .disc{color:var(--mut);font-size:11.5px;line-height:1.55;padding:2px 4px 0}
+  details.card>summary{cursor:pointer;list-style:none;font-size:12px;font-weight:700;color:#dce3f2;display:flex;align-items:center;justify-content:space-between;gap:8px}
+  details.card>summary::-webkit-details-marker{display:none}
+  details.card>summary::after{content:"▸";color:#8b96ab;font-size:12px;transition:transform .15s}
+  details.card[open]>summary::after{transform:rotate(90deg)}
+  details.card>summary .sub{font-size:10px;color:#8b96ab;font-weight:500}
+  .card .inner{margin-top:10px}
   #installBtn{display:none}
   .toast{min-height:20px;font-size:13px;color:var(--warn);margin-top:8px}
   .hide{display:none!important}
@@ -126,30 +132,48 @@
   <canvas id="chart" aria-label="Exact 5-minute BRTI chart vs price to beat"></canvas>
   <p class="note">Full 5-minute BRTI chart (1-second). Orange dashed = price to beat · shaded = settlement minute (last 60 ticks decide payout) · dashed grey = projected settlement. Strategy A only: the bot can trade any time in the window when confidence is historically backed.</p>
 
-  <div class="signal wait" id="signalBox" aria-live="polite">Watching for an edge… A needs ≥8¢ edge after fees; B logs cheap YES ≤40¢; C logs cheap NO ≤40¢; D fades |z|≥2; F skips when vol is out of band.</div>
+  <div class="signal wait" id="signalBox" aria-live="polite">Watching for an edge… Strategy A only trades when confidence and edge are strong enough.</div>
 </section>
 
-<section class="card" aria-label="Signal history">
-  <h2>Signal history — every window</h2>
+<details class="card" open aria-label="Paper results">
+  <summary>Paper results &amp; chart calibration <span class="sub">A only</span></summary>
+  <div class="inner">
+  <div id="stratList"><p class="note">No resolved paper trades yet. Start the bot and let it run across windows.</p></div>
+  <p class="note" id="calibrationNote">Chart calibration builds as windows resolve (candle series vs Polymarket's published stamps).</p>
+  <div id="tradeList"></div>
+  </div>
+</details>
+
+
+
+<details class="card" aria-label="Signal history">
+  <summary>Signal history — every window <span class="sub">tap to expand</span></summary>
+  <div class="inner">
   <div id="verdictList"><p class="note">No verdicts yet — the bot watches the full 5-minute window and records a confidence-backed verdict (or a no-trade at close) while running.</p></div>
-</section>
+  </div>
+</details>
 
-<section class="card" aria-label="Market learning">
-  <h2>Market learning — evidence, not guesses</h2>
+<details class="card" aria-label="Market learning">
+  <summary>Market learning <span class="sub">tap to expand</span></summary>
+  <div class="inner">
   <div id="learnList"><p class="note">Profiles build one per resolved window while the bot runs. The self-correction is deliberately slow: sigma correction activates only after 30 lock samples, fair-probability buckets after 50 — no overreacting to noise.</p></div>
-</section>
+  </div>
+</details>
 
-<section class="card" aria-label="Data coverage">
-  <h2>Data coverage — what market data can and cannot do</h2>
+<details class="card" aria-label="Data coverage">
+  <summary>Data coverage <span class="sub">tap to expand</span></summary>
+  <div class="inner">
   <table id="dcTable">
     <thead><tr><th>Category</th><th>Use</th><th>Latency</th><th>Available from Polymarket US</th></tr></thead>
     <tbody></tbody>
   </table>
   <p class="note">Mapped onto real endpoints: OHLCV → asset-price 1s candles, Liquidity → BBO quotes, Token metadata → event/market metadata; Transactions (whale detection) via the Binance public data mirror; Holder data has no public source.</p>
-</section>
+  </div>
+</details>
 
-<section class="card" aria-label="Whale watch">
-  <h2>Whale watch — Bitcoin big-money movement</h2>
+<details class="card" aria-label="Whale watch">
+  <summary>Whale watch — big money movement <span class="sub">tap to expand</span></summary>
+  <div class="inner">
   <p class="note" id="whaleNote">Watching recent BTC spot trades and order book pressure.</p>
   <p class="note">External context only (Binance spot/futures). It can help explain sharp 5-minute wicks, but it does <b>not</b> change the Polymarket/BRTI trading signal.</p>
   <div class="grid" id="whaleStats">
@@ -168,10 +192,12 @@
   <p class="note" id="ctxNote" style="margin-top:8px"></p>
   <div id="whaleList" style="margin-top:10px"><p class="note">Loading recent trades…</p></div>
   <div id="whaleLargest" style="margin-top:10px"></div>
-</section>
+  </div>
+</details>
 
-<section class="card" aria-label="Paper bot control">
-  <h2>Paper bot</h2>
+<details class="card" aria-label="Paper bot control">
+  <summary>Paper bot controls <span class="sub">tap to expand</span></summary>
+  <div class="inner">
   <div class="btns">
     <button class="act start" id="startBtn">▶ Start paper bot</button>
     <button class="act stop" id="stopBtn">■ STOP kill switch</button>
@@ -179,20 +205,16 @@
   <div class="toast" id="toast"></div>
   <p class="note" id="botNote">The paper bot logs hypothetical trades only — no real money, no API keys. It keeps running in the background while this app is closed. Signals also fire a phone notification (allow notifications when asked).</p>
   <button class="act start hide" id="installBtn" style="width:100%;margin-top:8px">Install app</button>
-</section>
+  </div>
+</details>
 
-<section class="card" aria-label="Paper results">
-  <h2>Paper results &amp; chart calibration</h2>
-  <div id="stratList"><p class="note">No resolved paper trades yet. Start the bot and let it run across windows.</p></div>
-  <p class="note" id="calibrationNote">Chart calibration builds as windows resolve (candle series vs Polymarket's published stamps).</p>
-  <div id="tradeList"></div>
-</section>
-
-<section class="card" aria-label="Settings">
-  <h2>Settings (read-only)</h2>
+<details class="card" aria-label="Settings">
+  <summary>Settings (read-only) <span class="sub">tap to expand</span></summary>
+  <div class="inner">
   <table id="settingsTable"><tbody></tbody></table>
   <p class="note">Enforced in <b>btc5m_bot.py</b>. Editing these values is a code change on purpose — live parameters should never change by accident from a phone tap.</p>
-</section>
+  </div>
+</details>
 
 <p class="disc">
   Paper only — this app cannot place real orders. Signals are estimates from live BRTI
