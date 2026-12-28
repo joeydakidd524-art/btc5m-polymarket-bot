@@ -1103,11 +1103,24 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                     if tap < 0.55:
                         local_req = req + 0.05
                 else:  # NO
+                    # Mid-window NO losses often come from reversals after price spent time below PTB.
                     if tap > 0.60:
                         debug[f"skip_{side}"] = f"time above PTB too strong for DOWN ({tap*100:.0f}% > 60%)"
                         continue
                     if tap > 0.45:
                         local_req = req + 0.05
+                    if horizon_bucket(remaining) == "mid_window":
+                        # Need clear "mostly below PTB" evidence mid-window; reversals are common.
+                        if tap > 0.35:
+                            debug[f"skip_{side}"] = f"mid-window DOWN blocked: time above PTB not low enough ({tap*100:.0f}% > 35%)"
+                            continue
+                        if paid > 0.70 and tap > 0.30:
+                            debug[f"skip_{side}"] = f"mid-window DOWN blocked: expensive NO needs stronger below-PTB time ({tap*100:.0f}% > 30%)"
+                            continue
+                        if paid > 0.70:
+                            local_req = max(local_req, req + 0.12)
+                        elif paid > 0.60:
+                            local_req = max(local_req, req + 0.06)
             if conf < local_req:
                 debug[f"skip_{side}"] = (
                     f"confidence {conf:.2f} < required {local_req:.2f} "
