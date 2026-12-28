@@ -55,11 +55,19 @@ per strategy per window, never doubles down. Losing windows lose the stake.
   buys YES or NO only if `fair − ask ≥ 0.08`, |diff| ≥ ~0.02% of BTC price,
   published/series baselines agree on sign, price ≤ 0.85.
 - **B — cheap YES** (docs quickstart example rule): buys YES when ask ≤ $0.40.
+- **C — cheap NO** (mirror of B on the NO side): buys NO when `1 − bid` ≤ $0.40.
+- **D — fade** (contrarian probe): when |z| ≥ 2.0 (projection stretched
+  beyond the behavior sigma), bets the *opposite* of the stretched
+  direction (z > 0 → NO; z < 0 → YES). No edge gate — it is an aggressive
+  probe to gather evidence; the paper record shows whether it helps.
+- **F — vol gate**: strategy A and D are skipped while the current 1s
+  vol (stdev of the last 60 candle diffs) exceeds 2× the median vol of
+  the series; B and C (pure price triggers) are not gated.
 
-Run both in paper for **200+ windows**, then `python3 btc5m_bot.py --report`
+Run all in paper for **200+ windows**, then `python3 btc5m_bot.py --report`
 and only consider live if a strategy's net P&L after fees is positive with
-a real sample. Expect A to be very selective; B may lose — that is the point
-of testing cheaply.
+a real sample. Expect A to be very selective; B/C may lose — that is the
+point of testing cheaply.
 
 ## Run it (dry / paper — no keys, no SDK needed)
 
