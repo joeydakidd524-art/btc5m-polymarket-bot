@@ -121,7 +121,7 @@
     <h1>BTC 5m Up or Down</h1>
     <div class="sub">Polymarket US · paper trading · BRTI</div>
   </div>
-  <button id="botPill" class="pill off" type="button" style="cursor:pointer;border:none;outline:none;-webkit-tap-highlight-color:transparent;appearance:none">BOT OFF</button>
+  <button id="botPill" class="pill off" type="button" style="cursor:pointer;border:none;outline:none;-webkit-tap-highlight-color:transparent;appearance:none;-webkit-appearance:none;background:#d93636;color:#fff">● BOT OFF</button>
 </header>
 <p class="reorder-hint">Tip: press and hold a section, then drag to move it up or down.</p>
 
@@ -442,9 +442,21 @@ function tickClock(){
 function render(d){
   const live = d.live || {}, bot = d.bot || {}, paper = d.paper || {};
   const pill = $("botPill");
-  pill.textContent = bot.running ? "● BOT RUNNING" : "● BOT OFF";
-  pill.className = "pill " + (bot.running ? "on" : "off");
-  pill.title = bot.running ? "Tap to turn bot off" : "Tap to turn bot on";
+  if (bot.running){
+    pill.textContent = "● BOT RUNNING";
+    pill.className = "pill on";
+    pill.style.background = "#1f7a43";
+    pill.style.color = "#ffffff";
+    pill.style.border = "1px solid #2fa45d";
+    pill.title = "Tap to turn bot off";
+  } else {
+    pill.textContent = "● BOT OFF";
+    pill.className = "pill off";
+    pill.style.background = "#d93636";
+    pill.style.color = "#ffffff";
+    pill.style.border = "1px solid #ff6b6b";
+    pill.title = "Tap to turn bot on";
+  }
 
   if (d.server_time){
     serverOffset = d.server_time - Date.now()/1000;
@@ -777,11 +789,17 @@ $("botPill").onclick = async () => {
       try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission(); } catch(e){}
       pill.textContent = "● BOT RUNNING";
       pill.className = "pill on";
+      pill.style.background = "#1f7a43";
+      pill.style.color = "#ffffff";
+      pill.style.border = "1px solid #2fa45d";
       const res = await post("/api/bot/start");
       if (res && res.error) throw new Error(res.error);
     } else {
       pill.textContent = "● BOT OFF";
       pill.className = "pill off";
+      pill.style.background = "#d93636";
+      pill.style.color = "#ffffff";
+      pill.style.border = "1px solid #ff6b6b";
       const res = await post("/api/bot/stop");
       if (res && res.error) throw new Error(res.error);
     }
