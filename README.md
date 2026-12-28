@@ -68,6 +68,26 @@ touch STOP                       # kill switch: halts new paper trades
 
 Logs: `logs/paper_trades.jsonl`, `logs/resolutions.jsonl`, `logs/orders.jsonl` (dry would-sends).
 
+## Mobile app (PWA)
+
+```bash
+python3 app_server.py            # serves the app on http://127.0.0.1:8765
+```
+
+Open that address in this phone's browser, then **Install app** (or browser menu →
+Add to Home screen). Screens: live 5-minute window (countdown, BRTI vs
+priceToBeat, projected settlement, fair %, bid/ask, chart, current signal),
+paper results per strategy + recent trades, bot Start/Stop (STOP kill switch,
+two-tap confirm), and the read-only settings table.
+
+Notes:
+
+- The server binds to `127.0.0.1` only — same phone. `BOT_APP_HOST=0.0.0.0`
+  exposes it on your LAN with **no authentication**; never expose it to the internet.
+- The paper bot keeps running in the background after you close the app;
+  the app server only needs to run while you use the app.
+- There is deliberately **no live-trading control** in the app.
+
 ## Going live (manual, operator-only — not done by any agent)
 
 1. Polymarket US account with KYC complete, funded; API keys from

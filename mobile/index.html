@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0e14">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>BTC 5m — Paper Bot</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" href="icon-192.png">
+<style>
+  :root{
+    --bg:#0b0e14; --card:#151a24; --card2:#1b2230; --line:#263046;
+    --txt:#e8ecf3; --mut:#8b96ab; --btc:#f7931a;
+    --up:#2fbf71; --down:#f0524f; --warn:#ffb020;
+    --r:18px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:var(--bg);color:var(--txt);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,Arial,sans-serif;}
+  body{padding:14px 14px calc(20px + env(safe-area-inset-bottom));max-width:520px;margin:0 auto;}
+  button{font:inherit}
+  .top{display:flex;align-items:center;gap:10px;padding:6px 2px 12px}
+  .logo{width:40px;height:40px;border-radius:50%;background:var(--btc);display:grid;place-items:center;flex:none}
+  .logo svg{width:26px;height:26px}
+  h1{font-size:19px;margin:0;line-height:1.15}
+  .sub{color:var(--mut);font-size:12.5px;margin-top:2px}
+  .pill{margin-left:auto;font-size:11.5px;font-weight:700;letter-spacing:.04em;
+    padding:6px 10px;border-radius:999px;border:1px solid var(--line);color:var(--mut);white-space:nowrap}
+  .pill.on{color:#06281a;background:var(--up);border-color:var(--up)}
+  .pill.off{color:var(--warn);border-color:#5a4517}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+    padding:16px;margin-bottom:12px}
+  .card h2{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--mut);margin:0 0 12px;font-weight:700}
+  .count{font-size:44px;font-weight:800;letter-spacing:-.02em;line-height:1;font-variant-numeric:tabular-nums}
+  .count small{font-size:15px;color:var(--mut);font-weight:600}
+  .bar{height:8px;background:var(--card2);border-radius:999px;overflow:hidden;margin:12px 0 4px}
+  .bar>i{display:block;height:100%;background:linear-gradient(90deg,var(--btc),#ffb84d);width:0%;transition:width .6s linear}
+  .winrow{display:flex;justify-content:space-between;color:var(--mut);font-size:12px;margin-bottom:14px}
+  .bigdiff{font-size:30px;font-weight:800;font-variant-numeric:tabular-nums}
+  .up{color:var(--up)} .down{color:var(--down)} .mut{color:var(--mut)}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+  .stat{background:var(--card2);border-radius:14px;padding:11px 12px}
+  .stat .k{font-size:11px;color:var(--mut);letter-spacing:.06em;text-transform:uppercase}
+  .stat .v{font-size:18px;font-weight:750;margin-top:3px;font-variant-numeric:tabular-nums}
+  canvas#chart{width:100%;height:150px;display:block;margin-top:14px;background:var(--card2);border-radius:14px}
+  .signal{border-radius:14px;padding:13px 14px;margin-top:14px;font-size:14.5px;line-height:1.45;border:1px solid var(--line)}
+  .signal.buy{border-color:#14532d;background:#0e2417}
+  .signal.wait{color:var(--mut)}
+  .btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  button.act{border:0;border-radius:14px;padding:15px 10px;font-weight:800;font-size:15px;cursor:pointer}
+  button.act:disabled{opacity:.45}
+  .start{background:var(--up);color:#06281a}
+  .stop{background:#2a1416;color:#ff8f8c;border:1px solid #5b2326!important}
+  .stop.armed{background:var(--down);color:#fff}
+  .note{color:var(--mut);font-size:12.5px;line-height:1.5;margin-top:10px}
+  .strat{display:flex;align-items:center;gap:10px;padding:11px 0;border-top:1px solid var(--line)}
+  .strat:first-of-type{border-top:0}
+  .strat .nm{font-weight:700}.strat .ds{color:var(--mut);font-size:12px}
+  .strat .amt{margin-left:auto;text-align:right;font-variant-numeric:tabular-nums}
+  .amt b{font-size:17px}.amt .s{display:block;color:var(--mut);font-size:11.5px}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  td{padding:8px 0;border-top:1px solid var(--line)}
+  tr:first-child td{border-top:0}
+  td:last-child{text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+  .trade{display:flex;gap:8px;align-items:center;padding:9px 0;border-top:1px solid var(--line);font-size:13px}
+  .trade:first-child{border-top:0}
+  .tag{font-size:10.5px;font-weight:800;padding:3px 7px;border-radius:999px;letter-spacing:.03em}
+  .tag.win{background:#0e2c1c;color:var(--up)} .tag.loss{background:#2c1414;color:var(--down)}
+  .trade .r{margin-left:auto;text-align:right;font-variant-numeric:tabular-nums}
+  .disc{color:var(--mut);font-size:11.5px;line-height:1.55;padding:2px 4px 0}
+  #installBtn{display:none}
+  .toast{min-height:20px;font-size:13px;color:var(--warn);margin-top:8px}
+  .hide{display:none!important}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="logo" aria-hidden="true">
+    <svg viewBox="0 0 24 24" fill="none"><path d="M7 20V9m0 0 2.2-1.8M7 9l-1.6 1.2M12 20V4m0 0 2.4 2M12 4l-1.7 1.4M17 20v-7m0 0 1.9-1.5M17 13l-1.4.9" stroke="#0b0e14" stroke-width="2.4" stroke-linecap="round"/></svg>
+  </div>
+  <div>
+    <h1>BTC 5m Up or Down</h1>
+    <div class="sub">Polymarket US · paper trading · BRTI</div>
+  </div>
+  <span id="botPill" class="pill off">BOT OFF</span>
+</header>
+
+<section class="card" aria-label="Live window">
+  <h2>Current window</h2>
+  <div class="count"><span id="countdown">--:--</span> <small>left</small></div>
+  <div class="bar"><i id="progress"></i></div>
+  <div class="winrow"><span id="windowTimes">—</span><span id="windowStatus">loading…</span></div>
+
+  <div class="bigdiff" id="bigDiff">—</div>
+  <div class="note" id="diffNote" style="margin-top:2px">Waiting for live BRTI…</div>
+
+  <div class="grid">
+    <div class="stat"><div class="k">Projected settlement</div><div class="v" id="projSettle">—</div></div>
+    <div class="stat"><div class="k">Fair chance ↑ Up</div><div class="v" id="fairUp">—</div></div>
+    <div class="stat"><div class="k">Best bid (YES)</div><div class="v" id="bidYes">—</div></div>
+    <div class="stat"><div class="k">Best ask (YES)</div><div class="v" id="askYes">—</div></div>
+  </div>
+
+  <canvas id="chart" width="640" height="300" aria-label="BTC price this window vs price to beat"></canvas>
+
+  <div class="signal wait" id="signalBox" aria-live="polite">No signal yet — strategy A only trades in the last 130s when its edge beats the ask by ≥8¢ after fees.</div>
+</section>
+
+<section class="card" aria-label="Paper bot control">
+  <h2>Paper bot</h2>
+  <div class="btns">
+    <button class="act start" id="startBtn">▶ Start paper bot</button>
+    <button class="act stop" id="stopBtn">■ STOP kill switch</button>
+  </div>
+  <div class="toast" id="toast"></div>
+  <p class="note" id="botNote">The paper bot logs hypothetical trades only — no real money, no API keys. It keeps running in the background while this app is closed.</p>
+  <button class="act start hide" id="installBtn" style="width:100%;margin-top:8px">Install app</button>
+</section>
+
+<section class="card" aria-label="Paper results">
+  <h2>Paper results</h2>
+  <div id="stratList"><p class="note">No resolved paper trades yet. Start the bot and let it run across windows.</p></div>
+  <div id="tradeList"></div>
+</section>
+
+<section class="card" aria-label="Settings">
+  <h2>Settings (read-only)</h2>
+  <table id="settingsTable"><tbody></tbody></table>
+  <p class="note">Enforced in <b>btc5m_bot.py</b>. Editing these values is a code change on purpose — live parameters should never change by accident from a phone tap.</p>
+</section>
+
+<p class="disc">
+  Paper only — this app cannot place real orders. $1 profit per winning window is a
+  sizing target, not a guarantee: a losing window loses its stake (capped at $5).
+  Polymarket US taker-fee rebate (70%) runs through Dec 31, 2026; P&L here credits
+  that rebate. Past paper results do not predict live results.
+</p>
+
+<script>
+const $ = id => document.getElementById(id);
+const fmt$ = (v, d=2) => v == null ? "—" : "$" + Number(v).toLocaleString(undefined,{minimumFractionDigits:d, maximumFractionDigits:d});
+const fmt2 = v => v == null ? "—" : Number(v).toFixed(2);
+const fmtCents = v => v == null ? "—" : Number(v).toFixed(2);
+let lastSeries = [], lastPtb = null, stopArmed = false, stopTimer = null;
+
+function drawChart(){
+  const cv = $("chart"), ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height, pad = 26;
+  ctx.clearRect(0,0,W,H);
+  if (!lastSeries.length || lastPtb == null){
+    ctx.fillStyle = "#8b96ab"; ctx.font = "600 24px system-ui";
+    ctx.fillText("Waiting for BTC prices…", pad, H/2); return;
+  }
+  const vals = lastSeries.map(p => p.c);
+  let lo = Math.min(...vals, lastPtb), hi = Math.max(...vals, lastPtb);
+  const span = Math.max(hi - lo, 1e-9); lo -= span*0.15; hi += span*0.15;
+  const X = i => pad + (W-2*pad) * (lastSeries.length===1 ? 1 : i/(lastSeries.length-1));
+  const Y = v => H-pad - (H-2*pad) * ((v-lo)/(hi-lo));
+  ctx.strokeStyle = "#8b96ab"; ctx.setLineDash([8,7]); ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(pad, Y(lastPtb)); ctx.lineTo(W-pad, Y(lastPtb)); ctx.stroke();
+  ctx.fillStyle = "#8b96ab"; ctx.font = "600 19px system-ui";
+  ctx.fillText("price to beat " + fmt$(lastPtb), pad, Y(lastPtb)-8);
+  ctx.setLineDash([]);
+  const up = vals[vals.length-1] >= lastPtb;
+  const grad = ctx.createLinearGradient(0,0,0,H);
+  grad.addColorStop(0, up ? "rgba(47,191,113,.35)" : "rgba(240,82,79,.35)");
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.beginPath(); ctx.moveTo(X(0), Y(vals[0]));
+  vals.forEach((v,i)=>ctx.lineTo(X(i), Y(v)));
+  ctx.lineTo(X(vals.length-1), H-pad); ctx.lineTo(X(0), H-pad); ctx.closePath();
+  ctx.fillStyle = grad; ctx.fill();
+  ctx.beginPath(); ctx.moveTo(X(0), Y(vals[0]));
+  vals.forEach((v,i)=>ctx.lineTo(X(i), Y(v)));
+  ctx.strokeStyle = up ? "#2fbf71" : "#f0524f"; ctx.lineWidth = 4; ctx.lineJoin="round"; ctx.stroke();
+  const lx = X(vals.length-1), ly = Y(vals[vals.length-1]);
+  ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(lx, ly, 7, 0, 7); ctx.fill();
+}
+
+function render(d){
+  const live = d.live || {}, bot = d.bot || {}, paper = d.paper || {};
+  $("botPill").textContent = bot.running ? "● BOT RUNNING" : "○ BOT OFF";
+  $("botPill").className = "pill " + (bot.running ? "on" : "off");
+  $("startBtn").disabled = !!bot.running;
+  $("stopBtn").disabled = !bot.running && !bot.stopped_by_kill_switch;
+
+  if (live.error){ $("windowStatus").textContent = "live data error"; $("diffNote").textContent = live.error; }
+  else {
+    const rem = Math.max(0, live.remaining_s || 0);
+    $("countdown").textContent = String(Math.floor(rem/60)).padStart(2,"0") + ":" + String(rem%60).padStart(2,"0");
+    $("progress").style.width = (100 - rem/3) + "%";
+    const t = ts => new Date(ts*1000).toISOString().slice(11,16) + " UTC";
+    $("windowTimes").textContent = t(live.window_start) + " – " + t(live.window_end);
+    $("windowStatus").textContent = (live.status||"").replace("MARKET_STATUS_","");
+
+    const diff = live.diff_vs_price_to_beat;
+    const el = $("bigDiff");
+    if (diff == null){ el.textContent = "—"; el.className = "bigdiff"; }
+    else {
+      const up = diff >= 0;
+      el.textContent = (up ? "▲ " : "▼ ") + (up?"+":"−") + fmt$(Math.abs(diff)).slice(1) + (up ? " UP" : " DOWN");
+      el.className = "bigdiff " + (up ? "up" : "down");
+    }
+    $("diffNote").textContent = live.current_brti != null
+      ? `BRTI ${fmt$(live.current_brti)} vs price to beat ${fmt$(live.price_to_beat)}`
+      : "Waiting for live BRTI…";
+    $("projSettle").textContent = fmt$(live.projected_settlement);
+    $("fairUp").textContent = live.fair_up == null ? "—" : (live.fair_up*100).toFixed(0) + "%";
+    $("bidYes").textContent = fmtCents(live.bid_yes);
+    $("askYes").textContent = fmtCents(live.ask_yes);
+
+    const sb = $("signalBox");
+    if (live.signals && live.signals.length){
+      const s = live.signals[0];
+      sb.className = "signal buy";
+      sb.innerHTML = `<b>Paper signal:</b> buy ${s.side} @ ${fmt2(s.paid_price)} · fair ${(s.fair_prob*100).toFixed(0)}% · edge +${(s.edge*100).toFixed(0)}¢ · ${fmt2(s.contracts)} contracts (${fmt$(s.gross_stake)} stake) — strategy ${s.strategy.startsWith("A")?"A projection":"B cheap YES"}.`;
+    } else {
+      sb.className = "signal wait";
+      sb.textContent = rem > 130
+        ? "No signal — strategy A trades only in the last 130s, and only with ≥8¢ edge after fees."
+        : "No signal this poll — no side clears the edge + fee bar right now.";
+    }
+    lastSeries = live.series || []; lastPtb = live.price_to_beat;
+    drawChart();
+  }
+
+  const per = paper.per_strategy || {};
+  const names = {A_projection:["A · Projection","last 130s, settlement math"], B_cheap_yes:["B · Cheap YES","ask ≤ 40¢ rule"]};
+  $("stratList").innerHTML = Object.keys(names).map(k => {
+    const s = per[k];
+    if (!s) return `<div class="strat"><div><div class="nm">${names[k][0]}</div><div class="ds">${names[k][1]}</div></div><div class="amt"><b>—</b><span class="s">no trades yet</span></div></div>`;
+    const pnl = s.pnl_net, cls = pnl >= 0 ? "up" : "down";
+    return `<div class="strat"><div><div class="nm">${names[k][0]}</div><div class="ds">${s.trades} trades · ${s.wins} wins (${(s.win_rate*100).toFixed(0)}%)</div></div><div class="amt"><b class="${cls}">${pnl>=0?"+":"−"}${fmt$(Math.abs(pnl)).slice(1)}</b><span class="s">net after rebates</span></div></div>`;
+  }).join("");
+
+  $("tradeList").innerHTML = (paper.recent||[]).map(t => {
+    const win = t.outcome === "won", pnl = t.pnl_net_of_rebate;
+    return `<div class="trade"><span class="tag ${win?"win":"loss"}">${win?"WIN":"LOSS"}</span>
+      <span><b>${t.side}</b> @ ${fmt2(t.paid_price)} · ${fmt2(t.contracts)} contracts</span>
+      <span class="r ${pnl>=0?"up":"down"}"><b>${pnl>=0?"+":"−"}${fmt$(Math.abs(pnl)).slice(1)}</b><span class="s mut" style="display:block;font-size:11px">${(t.strategy||"").startsWith("A")?"A":"B"} · stake ${fmt$(t.contracts*t.paid_price)}</span></span></div>`;
+  }).join("");
+
+  const s = d.settings || {};
+  const rows = [
+    ["Profit target per win", fmt$(s.target_profit_usd)],
+    ["Max stake / window", fmt$(s.max_stake_per_window_usd)],
+    ["Min edge after fees", s.min_edge ? (s.min_edge*100).toFixed(0) + "¢" : "—"],
+    ["Strategy A trade zone", s.trade_remaining_s ? `last ${s.trade_remaining_s[1]}–${s.trade_remaining_s[0]}s` : "—"],
+    ["Strategy B cheap YES", s.cheap_yes_max_ask ? "ask ≤ " + fmt2(s.cheap_yes_max_ask) : "—"],
+    ["Max contracts / trade", s.max_contracts ?? "—"],
+    ["Fee rebate kept", s.fee_rebate_keep != null ? (s.fee_rebate_keep*100) + "% (promo)" : "—"],
+  ];
+  $("settingsTable").querySelector("tbody").innerHTML =
+    rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join("");
+}
+
+async function refresh(){
+  try {
+    const r = await fetch("/api/status", {cache:"no-store"});
+    render(await r.json());
+  } catch(e){ $("diffNote").textContent = "App server unreachable — is app_server.py running?"; }
+}
+
+async function post(path){
+  const r = await fetch(path, {method:"POST"});
+  return r.json();
+}
+$("startBtn").onclick = async () => {
+  $("toast").textContent = "Starting paper bot…";
+  const out = await post("/api/bot/start");
+  $("toast").textContent = out.started ? `Paper bot started (pid ${out.pid}).` : (out.note || "Already running.");
+  refresh();
+};
+$("stopBtn").onclick = async () => {
+  if (!stopArmed){
+    stopArmed = true; $("stopBtn").textContent = "Tap again to confirm STOP"; $("stopBtn").classList.add("armed");
+    stopTimer = setTimeout(()=>{ stopArmed=false; $("stopBtn").textContent="■ STOP kill switch"; $("stopBtn").classList.remove("armed"); }, 4000);
+    return;
+  }
+  clearTimeout(stopTimer); stopArmed = false;
+  $("stopBtn").textContent = "■ STOP kill switch"; $("stopBtn").classList.remove("armed");
+  $("toast").textContent = "Stopping bot (kill switch)…";
+  await post("/api/bot/stop");
+  $("toast").textContent = "Bot stopped. No new paper trades will be logged.";
+  refresh();
+};
+
+let deferredInstall = null;
+window.addEventListener("beforeinstallprompt", e => {
+  e.preventDefault(); deferredInstall = e; $("installBtn").classList.remove("hide");
+});
+$("installBtn").onclick = async () => {
+  if (!deferredInstall) return;
+  deferredInstall.prompt();
+  await deferredInstall.userChoice; deferredInstall = null; $("installBtn").classList.add("hide");
+};
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(()=>{});
+refresh();
+setInterval(refresh, 5000);
+document.addEventListener("visibilitychange", ()=>{ if (!document.hidden) refresh(); });
+</script>
+</body>
+</html>
