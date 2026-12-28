@@ -868,7 +868,7 @@ window.addEventListener("focus", ()=>{ if (Date.now() - lastPollAt > 1500) refre
 window.addEventListener("online", resume);
 
 function initSectionReorder(){
-  const key = "btc5m_section_order_v1";
+  const key = "btc5m_section_order_v2";
   const cards = () => Array.from(document.querySelectorAll("[data-section-id]"));
   const container = () => {
     const first = document.querySelector("[data-section-id]");
