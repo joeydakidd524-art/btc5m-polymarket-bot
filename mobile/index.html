@@ -775,15 +775,20 @@ $("botPill").onclick = async () => {
     const running = !!(st.bot && st.bot.running);
     if (!running){
       try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission(); } catch(e){}
+      pill.textContent = "● BOT RUNNING";
+      pill.className = "pill on";
       const res = await post("/api/bot/start");
       if (res && res.error) throw new Error(res.error);
     } else {
+      pill.textContent = "● BOT OFF";
+      pill.className = "pill off";
       const res = await post("/api/bot/stop");
       if (res && res.error) throw new Error(res.error);
     }
     await refresh(true);
   } catch(e){
     $("windowStatus").textContent = "bot action failed";
+    await refresh(true);
   } finally {
     pill.disabled = false;
   }
