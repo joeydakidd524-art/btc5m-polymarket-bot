@@ -36,6 +36,7 @@ POLYMARKET_LIVE_TRADING=1 themselves (and keys are in env), it only logs.
 This code is never run live by an agent; tests use a fake client only.
 """
 import argparse
+import datetime
 import json
 import math
 import os
