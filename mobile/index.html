@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b0e14">
+<meta name="theme-color" content="#071a2d">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>BTC 5m — Paper Bot</title>
@@ -12,9 +12,10 @@
 <link rel="icon" href="icon-192.png">
 <style>
   :root{
-    --bg:#0b0e14; --card:#151a24; --card2:#1b2230; --line:#263046;
-    --txt:#e8ecf3; --mut:#8b96ab; --btc:#f7931a;
-    --up:#2fbf71; --down:#f0524f; --warn:#ffb020;
+    /* Sapphire Nightfall Whisper */
+    --bg:#071a2d; --card:#0d243a; --card2:#12314d; --line:#264a6d;
+    --txt:#e7f3ff; --mut:#9bc0df; --btc:#7ec8f2;
+    --up:#8ed6ff; --down:#4f7fa8; --warn:#c8e6ff;
     --r:18px;
   }
   *{box-sizing:border-box}
@@ -29,25 +30,25 @@
   .sub{color:var(--mut);font-size:12.5px;margin-top:2px}
   .pill{margin-left:auto;font-size:11.5px;font-weight:700;letter-spacing:.04em;
     padding:6px 10px;border-radius:999px;border:1px solid var(--line);color:var(--mut);white-space:nowrap}
-  .pill.on{color:#06281a;background:var(--up);border-color:var(--up)}
-  .pill.off{color:var(--warn);border-color:#5a4517}
+  .pill.on{color:#eaf7ff;background:#1a5f96;border-color:#7ec8f2}
+  .pill.off{color:#c7ddf0;border-color:#4f7fa8;background:#16324f}
   .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
     padding:16px;margin-bottom:12px}
   .card h2{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--mut);margin:0 0 12px;font-weight:700}
   .count{font-size:44px;font-weight:800;letter-spacing:-.02em;line-height:1;font-variant-numeric:tabular-nums}
   .count small{font-size:15px;color:var(--mut);font-weight:600}
   .bar{height:8px;background:var(--card2);border-radius:999px;overflow:hidden;margin:12px 0 4px}
-  .bar>i{display:block;height:100%;background:linear-gradient(90deg,var(--btc),#ffb84d);width:0%;transition:width .6s linear}
+  .bar>i{display:block;height:100%;background:linear-gradient(90deg,#2f6ea5,#9dd9ff);width:0%;transition:width .6s linear}
   .winrow{display:flex;justify-content:space-between;color:var(--mut);font-size:12px;margin-bottom:14px}
   .verdict{border-radius:14px;padding:14px;margin-bottom:12px;border:1px solid var(--line)}
-  .verdict.buyup{background:#0e2417;border-color:#14532d}
-  .verdict.buydn{background:#2a1416;border-color:#5b2326}
+  .verdict.buyup{background:#0f3557;border-color:#3a7fba}
+  .verdict.buydn{background:#0b2742;border-color:#2f5f8f}
   .verdict.wait{color:var(--mut)}
   .vaction{font-size:23px;font-weight:900;letter-spacing:.01em;line-height:1.15}
   .vaction.up{color:var(--up)} .vaction.dn{color:var(--down)} .vaction.skip{color:var(--txt)}
   .vdetail{font-size:13.5px;line-height:1.5;margin-top:6px}
   .vgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:11px}
-  .vcell{background:rgba(0,0,0,.28);border-radius:11px;padding:9px 11px}
+  .vcell{background:rgba(4,16,30,.35);border-radius:11px;padding:9px 11px}
   .vcell .k{font-size:10.5px;color:var(--mut);letter-spacing:.06em;text-transform:uppercase}
   .vcell .v{font-size:16.5px;font-weight:750;margin-top:2px;font-variant-numeric:tabular-nums}
   .bigdiff{font-size:30px;font-weight:800;font-variant-numeric:tabular-nums}
@@ -58,14 +59,14 @@
   .stat .v{font-size:18px;font-weight:750;margin-top:3px;font-variant-numeric:tabular-nums}
   canvas#chart{width:100%;height:180px;display:block;margin-top:14px;background:var(--card2);border-radius:14px}
   .signal{border-radius:14px;padding:13px 14px;margin-top:14px;font-size:14.5px;line-height:1.45;border:1px solid var(--line)}
-  .signal.buy{border-color:#14532d;background:#0e2417}
+  .signal.buy{border-color:#3a7fba;background:#0f3557}
   .signal.wait{color:var(--mut)}
   .btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
   button.act{border:0;border-radius:14px;padding:15px 10px;font-weight:800;font-size:15px;cursor:pointer}
   button.act:disabled{opacity:.45}
-  .start{background:var(--up);color:#06281a}
-  .stop{background:#2a1416;color:#ff8f8c;border:1px solid #5b2326!important}
-  .stop.armed{background:var(--down);color:#fff}
+  .start{background:#1a5f96;color:#eaf7ff;border:1px solid #5eaee6}
+  .stop{background:#132f4a;color:#c7ddf0;border:1px solid #3f6f98!important}
+  .stop.armed{background:#2a5f8f;color:#eaf7ff}
   .note{color:var(--mut);font-size:12.5px;line-height:1.5;margin-top:10px}
   .strat{display:flex;align-items:center;gap:10px;padding:11px 0;border-top:1px solid var(--line)}
   .strat:first-of-type{border-top:0}
@@ -79,23 +80,23 @@
   .trade{display:flex;gap:8px;align-items:center;padding:9px 0;border-top:1px solid var(--line);font-size:13px}
   .trade:first-child{border-top:0}
   .tag{font-size:10.5px;font-weight:800;padding:3px 7px;border-radius:999px;letter-spacing:.03em;white-space:nowrap}
-  .tag.win{background:#0e2c1c;color:var(--up)} .tag.loss{background:#2c1414;color:var(--down)}
-  .tag.skip{background:var(--card2);color:var(--mut)} .tag.pend{background:#2c2410;color:var(--warn)}
+  .tag.win{background:#153a5c;color:var(--up)} .tag.loss{background:#102a43;color:#9bc0df}
+  .tag.skip{background:var(--card2);color:var(--mut)} .tag.pend{background:#16385a;color:var(--warn)}
   .trade .r{margin-left:auto;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
   .trade .mid{color:var(--mut);font-size:12px;line-height:1.4}
   .disc{color:var(--mut);font-size:11.5px;line-height:1.55;padding:2px 4px 0}
-  details.card>summary{cursor:pointer;list-style:none;font-size:12px;font-weight:700;color:#dce3f2;display:flex;align-items:center;justify-content:space-between;gap:8px}
+  details.card>summary{cursor:pointer;list-style:none;font-size:12px;font-weight:700;color:#dcebfa;display:flex;align-items:center;justify-content:space-between;gap:8px}
   details.card>summary::-webkit-details-marker{display:none}
-  details.card>summary::after{content:"▸";color:#8b96ab;font-size:12px;transition:transform .15s}
+  details.card>summary::after{content:"▸";color:#9bc0df;font-size:12px;transition:transform .15s}
   details.card[open]>summary::after{transform:rotate(90deg)}
-  details.card>summary .sub{font-size:10px;color:#8b96ab;font-weight:500}
+  details.card>summary .sub{font-size:10px;color:#9bc0df;font-weight:500}
   .card .inner{margin-top:10px}
   [data-section-id]{-webkit-tap-highlight-color:transparent}
-  .dragging{opacity:.55;transform:scale(.98);outline:1px dashed rgba(126,168,255,.7);user-select:none;-webkit-user-select:none}
+  .dragging{opacity:.55;transform:scale(.98);outline:1px dashed rgba(126,200,242,.75);user-select:none;-webkit-user-select:none}
   .swipe-shell{padding:0;overflow:hidden}
   .swipe-tabs{display:flex;gap:8px;padding:10px 14px 0}
-  .swipe-tab{flex:1;border:1px solid #26324a;background:#111826;color:#c9d3e6;border-radius:999px;padding:7px 10px;font-size:12px;font-weight:700}
-  .swipe-tab.active{background:#1a2740;border-color:#3a64ad;color:#fff}
+  .swipe-tab{flex:1;border:1px solid #2a5278;background:#102a44;color:#cfe6f8;border-radius:999px;padding:7px 10px;font-size:12px;font-weight:700}
+  .swipe-tab.active{background:#1a4f80;border-color:#7ec8f2;color:#f0f8ff}
   .swipe-track{display:flex;align-items:flex-start;overflow-x:auto;overflow-y:hidden;scroll-snap-type:x mandatory;-webkit-overflow-scrolling:touch;scroll-behavior:smooth;transition:height .15s ease}
   .swipe-track::-webkit-scrollbar{display:none}
   .swipe-slide{min-width:100%;scroll-snap-align:start;padding:10px 14px 4px;box-sizing:border-box}
@@ -104,10 +105,10 @@
   .swipe-slide .signal{margin:10px 0 0}
   .swipe-slide #tradeList{margin-top:8px}
   .swipe-dots{display:flex;justify-content:center;gap:6px;padding:2px 0 6px}
-  .swipe-dots span{width:6px;height:6px;border-radius:50%;background:#3a445a}
-  .swipe-dots span.active{background:#7ea8ff}
-  .drop-before{box-shadow:0 -3px 0 #4f8df7}
-  .drop-after{box-shadow:0 3px 0 #4f8df7}
+  .swipe-dots span{width:6px;height:6px;border-radius:50%;background:#3a6488}
+  .swipe-dots span.active{background:#9dd9ff}
+  .drop-before{box-shadow:0 -3px 0 #7ec8f2}
+  .drop-after{box-shadow:0 3px 0 #7ec8f2}
   .reorder-hint{font-size:10px;color:var(--mut);margin:-4px 2px 10px}
   #installBtn{display:none}
   .toast{min-height:20px;font-size:13px;color:var(--warn);margin-top:8px}
@@ -117,13 +118,13 @@
 <body>
 <header class="top">
   <div class="logo" aria-hidden="true">
-    <svg viewBox="0 0 24 24" fill="none"><path d="M7 20V9m0 0 2.2-1.8M7 9l-1.6 1.2M12 20V4m0 0 2.4 2M12 4l-1.7 1.4M17 20v-7m0 0 1.9-1.5M17 13l-1.4.9" stroke="#0b0e14" stroke-width="2.4" stroke-linecap="round"/></svg>
+    <svg viewBox="0 0 24 24" fill="none"><path d="M7 20V9m0 0 2.2-1.8M7 9l-1.6 1.2M12 20V4m0 0 2.4 2M12 4l-1.7 1.4M17 20v-7m0 0 1.9-1.5M17 13l-1.4.9" stroke="#071a2d" stroke-width="2.4" stroke-linecap="round"/></svg>
   </div>
   <div>
     <h1>BTC 5m Up or Down</h1>
     <div class="sub">Polymarket US · paper trading · BRTI</div>
   </div>
-  <button id="botPill" class="pill off" type="button" style="cursor:pointer;border:none;outline:none;-webkit-tap-highlight-color:transparent;appearance:none;-webkit-appearance:none;background:#d93636;color:#fff">● BOT OFF</button>
+  <button id="botPill" class="pill off" type="button" style="cursor:pointer;border:none;outline:none;-webkit-tap-highlight-color:transparent;appearance:none;-webkit-appearance:none;background:#16324f;color:#c7ddf0;border:1px solid #4f7fa8">● BOT OFF</button>
 </header>
 <p class="reorder-hint">Tip: press and hold a section, then drag to move it up or down.</p>
 
@@ -165,7 +166,7 @@
     </div>
     <div class="swipe-slide">
 <div class="card" aria-label="Paper results" style="padding:0;border:0;background:transparent">
-  <h2 style="font-size:12px;font-weight:700;color:#dce3f2;margin:0 0 10px">Paper results &amp; chart calibration <span class="sub" style="font-size:10px;color:#8b96ab;font-weight:500">A only</span></h2>
+  <h2 style="font-size:12px;font-weight:700;color:#dcebfa;margin:0 0 10px">Paper results &amp; chart calibration <span class="sub" style="font-size:10px;color:#9bc0df;font-weight:500">A only</span></h2>
   <div id="stratList"><p class="note">No resolved paper trades yet. Start the bot and let it run across windows.</p></div>
   <p class="note" id="calibrationNote">Chart calibration builds as windows resolve (candle series vs Polymarket's published stamps).</p>
   <div id="tradeList"></div>
@@ -173,7 +174,7 @@
     </div>
     <div class="swipe-slide">
 <div class="card" aria-label="Whale watch" style="padding:0;border:0;background:transparent">
-  <h2 style="font-size:12px;font-weight:700;color:#dce3f2;margin:0 0 10px">Whale watch — big money movement</h2>
+  <h2 style="font-size:12px;font-weight:700;color:#dcebfa;margin:0 0 10px">Whale watch — big money movement</h2>
   <div class="inner">
   <p class="note" id="whaleNote">Watching recent BTC spot trades and order book pressure.</p>
   <p class="note">External context only (Binance spot/futures). It can help explain sharp 5-minute wicks, but it does <b>not</b> change the Polymarket/BRTI trading signal.</p>
@@ -233,11 +234,11 @@
   <summary>Settings (read-only) <span class="sub">tap to expand</span></summary>
   <div class="inner">
   <table id="settingsTable"><tbody></tbody></table>
-  <div class="card" style="margin:10px 0 0;padding:12px;background:#10141d">
+  <div class="card" style="margin:10px 0 0;padding:12px;background:#102a44">
     <h2 style="margin-bottom:8px">Server connection (for shared APK)</h2>
     <p class="note" style="margin-bottom:8px">Leave empty for this device's local server. To make the APK work for anyone, deploy the backend and paste its URL here (example: https://your-bot.onrender.com).</p>
     <div style="display:flex;gap:8px">
-      <input id="serverUrlInput" type="url" placeholder="https://your-server.example.com" style="flex:1;min-width:0;background:#0b0f16;color:#e8ecf3;border:1px solid #2a3242;border-radius:10px;padding:10px 12px;font-size:13px" />
+      <input id="serverUrlInput" type="url" placeholder="https://your-server.example.com" style="flex:1;min-width:0;background:#091c2f;color:#e7f3ff;border:1px solid #2a5278;border-radius:10px;padding:10px 12px;font-size:13px" />
       <button id="saveServerBtn" class="act start" style="flex:0 0 auto">Save</button>
     </div>
     <p class="note" id="serverUrlNote" style="margin-top:8px"></p>
@@ -287,7 +288,7 @@ function drawChart(live){
   ctx.setTransform(dpr,0,0,dpr,0,0);
   ctx.clearRect(0,0,cw,ch);
   const series = (live && live.series) || [], ptb = live && live.price_to_beat;
-  ctx.fillStyle = "#8b96ab"; ctx.font = "600 12px system-ui";
+  ctx.fillStyle = "#9bc0df"; ctx.font = "600 12px system-ui";
   if (!series.length || ptb == null){
     ctx.fillText("Waiting for BTC prices…", 14, ch/2); return;
   }
@@ -303,25 +304,25 @@ function drawChart(live){
   const Y = v => padT + ih * (1 - (v - lo) / (hi - lo));
 
   // Settlement minute shading (last 60 ticks decide payout)
-  ctx.fillStyle = "rgba(247,147,26,.09)";
+  ctx.fillStyle = "rgba(126,200,242,.10)";
   ctx.fillRect(X(x1-60), padT, X(x1)-X(x1-60), ih);
-  ctx.fillStyle = "rgba(247,147,26,.75)"; ctx.font = "600 10px system-ui";
+  ctx.fillStyle = "rgba(157,217,255,.85)"; ctx.font = "600 10px system-ui";
   ctx.fillText("SETTLEMENT MIN", X(x1-60)+4, padT - 4);
 
   // Horizontal gridlines + $ labels (5 ticks, like Polymarket axis)
-  ctx.strokeStyle = "rgba(255,255,255,.06)"; ctx.lineWidth = 1;
-  ctx.fillStyle = "#8b96ab"; ctx.font = "600 10px system-ui";
+  ctx.strokeStyle = "rgba(155,192,223,.10)"; ctx.lineWidth = 1;
+  ctx.fillStyle = "#9bc0df"; ctx.font = "600 10px system-ui";
   for (let i=0;i<5;i++){
     const v = lo + (hi-lo)*i/4, y = Y(v);
     ctx.beginPath(); ctx.moveTo(padL,y); ctx.lineTo(padL+iw,y); ctx.stroke();
     ctx.fillText(fmt$(v,0).replace("$","$"), padL+iw+6, y+3);
   }
 
-  // Price-to-beat dashed line (Polymarket chart color #F7931A)
-  ctx.strokeStyle = "#f7931a"; ctx.setLineDash([6,5]); ctx.lineWidth = 1.6;
+  // Price-to-beat dashed line (Sapphire accent)
+  ctx.strokeStyle = "#7ec8f2"; ctx.setLineDash([6,5]); ctx.lineWidth = 1.6;
   ctx.beginPath(); ctx.moveTo(padL, Y(ptb)); ctx.lineTo(padL+iw, Y(ptb)); ctx.stroke();
   ctx.setLineDash([]);
-  ctx.fillStyle = "#f7931a";
+  ctx.fillStyle = "#7ec8f2";
   ctx.fillText("to beat " + fmt$(ptb), padL+4, Y(ptb)-5);
 
   // Price line: orange before settlement minute, green/red inside it
@@ -337,7 +338,7 @@ function drawChart(live){
       const x = X(series[i].t), y = Y(series[i].c);
       if (!started){ ctx.moveTo(x,y); started = true; } else ctx.lineTo(x,y);
     }
-    ctx.strokeStyle = pass === 0 ? "#f7931a" : (upNow ? "#2fbf71" : "#f0524f");
+    ctx.strokeStyle = pass === 0 ? "#7ec8f2" : (upNow ? "#8ed6ff" : "#4f7fa8");
     ctx.lineWidth = pass === 0 ? 2 : 3;
     ctx.stroke();
   }
@@ -345,23 +346,23 @@ function drawChart(live){
   // Projected settlement: dashed extension to window end + diamond marker
   const last = series[series.length-1];
   if (proj != null){
-    ctx.strokeStyle = "rgba(232,236,243,.65)"; ctx.setLineDash([4,4]); ctx.lineWidth = 1.4;
+    ctx.strokeStyle = "rgba(231,243,255,.65)"; ctx.setLineDash([4,4]); ctx.lineWidth = 1.4;
     ctx.beginPath(); ctx.moveTo(X(last.t), Y(last.c)); ctx.lineTo(X(x1), Y(proj)); ctx.stroke();
     ctx.setLineDash([]);
     const dx = X(x1)-2, dy = Y(proj);
-    ctx.fillStyle = "#e8ecf3";
+    ctx.fillStyle = "#e7f3ff";
     ctx.beginPath(); ctx.moveTo(dx,dy-6); ctx.lineTo(dx+6,dy); ctx.lineTo(dx,dy+6); ctx.lineTo(dx-6,dy); ctx.closePath(); ctx.fill();
   }
 
   // Current price dot + label
   const lx = X(last.t), ly = Y(last.c);
-  ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(lx, ly, 4, 0, 7); ctx.fill();
-  ctx.fillStyle = upNow ? "#2fbf71" : "#f0524f";
+  ctx.fillStyle = "#eaf7ff"; ctx.beginPath(); ctx.arc(lx, ly, 4, 0, 7); ctx.fill();
+  ctx.fillStyle = upNow ? "#8ed6ff" : "#4f7fa8";
   ctx.font = "800 11px system-ui";
   ctx.fillText(fmt$(last.c), Math.min(lx+8, padL+iw-58), Math.max(ly-8, 12));
 
   // Time labels
-  ctx.fillStyle = "#8b96ab"; ctx.font = "600 10px system-ui";
+  ctx.fillStyle = "#9bc0df"; ctx.font = "600 10px system-ui";
   const hm = t => new Date(t*1000).toLocaleTimeString("en-US", {timeZone:ET_ZONE, hour:"numeric", minute:"2-digit", hour12:true});
   ctx.fillText(hm(x0) + " ET", padL, ch-5);
   ctx.fillText(hm(x1), padL+iw-42, ch-5);
@@ -458,16 +459,16 @@ function render(d){
   if (bot.running){
     pill.textContent = "● BOT RUNNING";
     pill.className = "pill on";
-    pill.style.background = "#1f7a43";
-    pill.style.color = "#ffffff";
-    pill.style.border = "1px solid #2fa45d";
+    pill.style.background = "#1a5f96";
+    pill.style.color = "#eaf7ff";
+    pill.style.border = "1px solid #7ec8f2";
     pill.title = "Tap to turn bot off";
   } else {
     pill.textContent = "● BOT OFF";
     pill.className = "pill off";
-    pill.style.background = "#d93636";
-    pill.style.color = "#ffffff";
-    pill.style.border = "1px solid #ff6b6b";
+    pill.style.background = "#16324f";
+    pill.style.color = "#c7ddf0";
+    pill.style.border = "1px solid #4f7fa8";
     pill.title = "Tap to turn bot on";
   }
 
@@ -802,17 +803,17 @@ $("botPill").onclick = async () => {
       try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission(); } catch(e){}
       pill.textContent = "● BOT RUNNING";
       pill.className = "pill on";
-      pill.style.background = "#1f7a43";
-      pill.style.color = "#ffffff";
-      pill.style.border = "1px solid #2fa45d";
+      pill.style.background = "#1a5f96";
+      pill.style.color = "#eaf7ff";
+      pill.style.border = "1px solid #7ec8f2";
       const res = await post("/api/bot/start");
       if (res && res.error) throw new Error(res.error);
     } else {
       pill.textContent = "● BOT OFF";
       pill.className = "pill off";
-      pill.style.background = "#d93636";
-      pill.style.color = "#ffffff";
-      pill.style.border = "1px solid #ff6b6b";
+      pill.style.background = "#16324f";
+      pill.style.color = "#c7ddf0";
+      pill.style.border = "1px solid #4f7fa8";
       const res = await post("/api/bot/stop");
       if (res && res.error) throw new Error(res.error);
     }
