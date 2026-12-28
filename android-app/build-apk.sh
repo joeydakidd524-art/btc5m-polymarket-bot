@@ -95,16 +95,16 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
-/** BTC 5m Bot shell: loads the bundled dashboard (assets/index.html).
- *  In APK mode the page calls the bot server at http://127.0.0.1:8765
- *  (see API_BASE in index.html). If that server is not running the page
- *  itself shows how to start it in Termux. */
+/** BTC 5m Bot shell.
+ *  Auto-updates: loads remote server URL when baked/configured, falls back to
+ *  bundled dashboard (assets/index.html) when offline. */
 public class MainActivity extends Activity {
     private WebView web;
     private boolean wasPaused = false;
     private long pausedAtMs = 0;
     private static final String SIGNAL_CHANNEL = "btc5m_signals";
     private static final int NOTIF_PERM_REQUEST = 1001;
+    private static final String BAKED_SERVER_URL = "__BTC5M_SERVER_URL__";
 
     private void postSignalNotification(String title, String body) {
         try {
@@ -155,11 +155,26 @@ public class MainActivity extends Activity {
         web.setFocusableInTouchMode(true);
         getWindow().setStatusBarColor(0xFF0B0E14);
         getWindow().setNavigationBarColor(0xFF0B0E14);
+        final String localUrl = "file:///android_asset/index.html";
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean onRenderProcessGone(WebView v,
                     android.webkit.RenderProcessGoneDetail detail) {
                 try { recreate(); } catch (Exception ignored) {}
                 return true;
+            }
+            @Override public void onReceivedError(WebView v, int code, String desc, String failingUrl) {
+                if (failingUrl != null && !failingUrl.startsWith("file:")) {
+                    try { v.stopLoading(); v.loadUrl(localUrl); } catch (Exception ignored) {}
+                }
+            }
+            @Override public void onReceivedError(WebView v, android.webkit.WebResourceRequest req,
+                    android.webkit.WebResourceError err) {
+                try {
+                    if (req != null && req.isForMainFrame() && req.getUrl() != null
+                            && !"file".equals(req.getUrl().getScheme())) {
+                        v.stopLoading(); v.loadUrl(localUrl);
+                    }
+                } catch (Exception ignored) {}
             }
         });
         web.addJavascriptInterface(new Object() {
@@ -174,7 +189,9 @@ public class MainActivity extends Activity {
                 new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
                 NOTIF_PERM_REQUEST); } catch (Exception ignored) {}
         }
-        web.loadUrl("file:///android_asset/index.html");
+        String startUrl = (BAKED_SERVER_URL != null && BAKED_SERVER_URL.startsWith("http")) ? BAKED_SERVER_URL : localUrl;
+        web.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
+        web.loadUrl(startUrl);
         setContentView(web);
     }
 
@@ -222,6 +239,27 @@ public class MainActivity extends Activity {
     }
 }
 EOF
+
+# Bake server URL into APK for auto-updates (loads remote UI when available).
+if [ -n "${SERVER_URL:-}" ]; then
+  python3 - "$WORK" "$SERVER_URL" <<'PY2'
+import sys, pathlib
+work, url = sys.argv[1], sys.argv[2]
+p = pathlib.Path(work + "/src/com/btc5mpaperbot/app/MainActivity.java")
+s = p.read_text()
+p.write_text(s.replace('__BTC5M_SERVER_URL__', url))
+print('baked SERVER_URL into MainActivity')
+PY2
+else
+  python3 - "$WORK" <<'PY2'
+import sys, pathlib
+work = sys.argv[1]
+p = pathlib.Path(work + "/src/com/btc5mpaperbot/app/MainActivity.java")
+s = p.read_text()
+p.write_text(s.replace('__BTC5M_SERVER_URL__', ''))
+print('no SERVER_URL baked (local mode)')
+PY2
+fi
 
 javac -cp "$ANDROID_JAR" -d "$WORK/classes" "$WORK/src/com/btc5mpaperbot/app/MainActivity.java"
 d8 --lib "$ANDROID_JAR" --output "$WORK/dex" $(find "$WORK/classes" -name '*.class')

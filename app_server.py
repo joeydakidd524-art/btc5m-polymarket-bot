@@ -565,16 +565,16 @@ def status_snapshot(force=False):
     got = _refreshing.acquire(blocking=False)
     if not got:
         # Another refresh is in flight; serve stale same-window cache if available.
-        if cached is not None and cached_win == win:
+        if not force and cached is not None and cached_win == win:
             return cached
-        # No usable cache for this window: wait briefly for in-flight refresh.
+        # No usable cache for this window (or force requested): wait for in-flight refresh.
         if _refreshing.acquire(timeout=3):
             _refreshing.release()
         _, cached2, win2 = _cache_get()
         cur = bot.window_start()
-        if cached2 is not None and win2 == cur:
+        if not force and cached2 is not None and win2 == cur:
             return cached2
-        # Still wrong window (rollover race). Compute directly for current window.
+        # Force requested or still wrong window (rollover race): compute fresh.
         data = _compute_snapshot()
         _cache_put(data, bot.window_start())
         return data
