@@ -90,7 +90,8 @@
   details.card[open]>summary::after{transform:rotate(90deg)}
   details.card>summary .sub{font-size:10px;color:#8b96ab;font-weight:500}
   .card .inner{margin-top:10px}
-  .dragging{opacity:.55;transform:scale(.98);outline:1px dashed rgba(126,168,255,.7)}
+  [data-section-id]{-webkit-tap-highlight-color:transparent}
+  .dragging{opacity:.55;transform:scale(.98);outline:1px dashed rgba(126,168,255,.7);user-select:none;-webkit-user-select:none}
   .drop-before{box-shadow:0 -3px 0 #4f8df7}
   .drop-after{box-shadow:0 3px 0 #4f8df7}
   .reorder-hint{font-size:10px;color:var(--mut);margin:-4px 2px 10px}
@@ -853,55 +854,106 @@ function initSectionReorder(){
   }
   applySaved();
 
-  let pressTimer = null, dragEl = null, startY=0, startX=0, pointerId=null, moved=false;
+  let pressTimer = null, dragEl = null, startY=0, startX=0, pointerId=null, moved=false, activeTouch=false;
   function clearPress(){ if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } }
   function cleanup(){
     clearPress();
-    if (dragEl){ dragEl.classList.remove("dragging"); dragEl.style.userSelect=""; }
-    cards().forEach(el => el.classList.remove("drop-before","drop-after"));
-    dragEl = null; pointerId = null; moved=false;
-  }
-  function onPointerDown(e){
-    if (e.button != null && e.button !== 0) return;
-    const card = e.target.closest("[data-section-id]");
-    if (!card) return;
-    if (e.target.closest("button,a,input,select,textarea,label,canvas")) return;
-    startY = e.clientY; startX = e.clientX; moved=false;
-    clearPress();
-    pressTimer = setTimeout(() => {
-      dragEl = card; pointerId = e.pointerId;
-      card.classList.add("dragging");
-      card.style.userSelect = "none";
-      if (navigator.vibrate) try { navigator.vibrate(20); } catch(_){}
-    }, 450);
-  }
-  function onPointerMove(e){
-    if (pressTimer && !dragEl){
-      if (Math.abs(e.clientY-startY) > 8 || Math.abs(e.clientX-startX) > 8) clearPress();
-      return;
+    if (dragEl){
+      dragEl.classList.remove("dragging");
+      dragEl.style.userSelect="";
+      dragEl.style.webkitUserSelect="";
+      dragEl.style.touchAction="";
     }
-    if (!dragEl || e.pointerId !== pointerId) return;
+    document.body.style.touchAction="";
+    cards().forEach(el => el.classList.remove("drop-before","drop-after"));
+    dragEl = null; pointerId = null; moved=false; activeTouch=false;
+  }
+  function beginDrag(card, pid){
+    dragEl = card; pointerId = pid;
+    card.classList.add("dragging");
+    card.style.userSelect = "none";
+    card.style.webkitUserSelect = "none";
+    card.style.touchAction = "none";
+    document.body.style.touchAction = "none";
+    if (navigator.vibrate) try { navigator.vibrate(20); } catch(_){}
+  }
+  function moveDrag(clientY){
+    if (!dragEl) return;
     moved = true;
-    e.preventDefault();
     const els = cards().filter(el => el !== dragEl);
     let over = null;
     for (const el of els){
       const r = el.getBoundingClientRect();
-      if (e.clientY >= r.top && e.clientY <= r.bottom){ over = el; break; }
+      if (clientY >= r.top && clientY <= r.bottom){ over = el; break; }
     }
     cards().forEach(el => el.classList.remove("drop-before","drop-after"));
-    if (!over) return;
+    if (!over) {
+      // allow dropping at ends
+      if (els.length){
+        const first = els[0].getBoundingClientRect();
+        const last = els[els.length-1].getBoundingClientRect();
+        if (clientY < first.top) over = els[0];
+        else if (clientY > last.bottom) over = els[els.length-1];
+      }
+      if (!over) return;
+    }
     const r = over.getBoundingClientRect();
-    const before = e.clientY < r.top + r.height/2;
+    const before = clientY < r.top + r.height/2;
     over.classList.add(before ? "drop-before" : "drop-after");
     const parent = container();
     if (!parent) return;
     if (before) parent.insertBefore(dragEl, over);
     else parent.insertBefore(dragEl, over.nextSibling);
   }
+  function onPointerDown(e){
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const card = e.target.closest("[data-section-id]");
+    if (!card) return;
+    if (e.target.closest("button,a,input,select,textarea,label,canvas")) return;
+    startY = e.clientY; startX = e.clientX; moved=false; activeTouch = e.pointerType === "touch";
+    clearPress();
+    pressTimer = setTimeout(() => {
+      beginDrag(card, e.pointerId);
+      try { card.setPointerCapture && card.setPointerCapture(e.pointerId); } catch(_){}
+    }, 450);
+  }
+  function onPointerMove(e){
+    if (pressTimer && !dragEl){
+      if (Math.abs(e.clientY-startY) > 10 || Math.abs(e.clientX-startX) > 10) clearPress();
+      return;
+    }
+    if (!dragEl || e.pointerId !== pointerId) return;
+    e.preventDefault();
+    moveDrag(e.clientY);
+  }
   let suppressClickUntil = 0;
   function onPointerUp(e){
-    if (dragEl && e.pointerId === pointerId && moved) { saveOrder(); suppressClickUntil = Date.now() + 400; }
+    if (dragEl && e.pointerId === pointerId && moved) { saveOrder(); suppressClickUntil = Date.now() + 500; }
+    cleanup();
+  }
+  // Touch fallback for WebViews where pointer events are flaky
+  function onTouchStart(e){
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const card = t.target.closest("[data-section-id]");
+    if (!card) return;
+    if (t.target.closest("button,a,input,select,textarea,label,canvas")) return;
+    startY = t.clientY; startX = t.clientX; moved=false;
+    clearPress();
+    pressTimer = setTimeout(() => { beginDrag(card, "touch"); }, 450);
+  }
+  function onTouchMove(e){
+    const t = e.touches[0]; if (!t) return;
+    if (pressTimer && !dragEl){
+      if (Math.abs(t.clientY-startY) > 10 || Math.abs(t.clientX-startX) > 10) clearPress();
+      return;
+    }
+    if (!dragEl || pointerId !== "touch") return;
+    e.preventDefault();
+    moveDrag(t.clientY);
+  }
+  function onTouchEnd(){
+    if (dragEl && pointerId === "touch" && moved) { saveOrder(); suppressClickUntil = Date.now() + 500; }
     cleanup();
   }
   document.addEventListener("click", (e)=>{ if (Date.now() < suppressClickUntil && e.target.closest("[data-section-id]")) { e.preventDefault(); e.stopPropagation(); } }, true);
@@ -910,6 +962,10 @@ function initSectionReorder(){
   document.addEventListener("pointermove", onPointerMove, {passive:false});
   document.addEventListener("pointerup", onPointerUp, {passive:true});
   document.addEventListener("pointercancel", cleanup, {passive:true});
+  document.addEventListener("touchstart", onTouchStart, {passive:true});
+  document.addEventListener("touchmove", onTouchMove, {passive:false});
+  document.addEventListener("touchend", onTouchEnd, {passive:true});
+  document.addEventListener("touchcancel", cleanup, {passive:true});
 }
 
 initSectionReorder();
