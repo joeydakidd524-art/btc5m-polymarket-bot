@@ -493,6 +493,12 @@ function renderLearning(d){
     const wr = dep.paper_win_rate!=null ? (dep.paper_win_rate*100).toFixed(0)+'%' : '—';
     row("Forward-test stage", `${dep.stage} · ${dep.paper_trades_resolved||0} resolved / ${dep.paper_trades_total||0} trades · P&L $${Number(dep.paper_net_pnl_after_rebate||0).toFixed(2)}`, wr, dep.ready_for_micro_live ? "micro-live checklist: data-ready (operator only)" : "paper only");
     row("API / execution health", `latency avg ${dep.latency_ms_avg ?? "—"}ms · p95 ${dep.latency_ms_p95 ?? "—"}ms · ok ${dep.latency_ok_rate!=null ? (dep.latency_ok_rate*100).toFixed(0)+'%' : '—'}`, String(dep.latency_samples||0), "latency samples");
+    const calb = dep.calibration || {};
+    if (calb.samples)
+      row("Calibration / Brier", `Brier ${calb.brier ?? "—"} (lower is better; 0.25 = coin flip) · ${calb.samples} scored verdicts`, calb.brier!=null ? (calb.brier<=0.20?"good":"learning") : "—", "predicted vs actual UP");
+    const wf = dep.walk_forward || {};
+    if (wf.folds)
+      row("Walk-forward backtest", `${wf.folds} folds · avg acc ${(wf.avg_accuracy*100).toFixed(0)}% · avg Brier ${wf.avg_brier} · selective PnL proxy ${wf.avg_selective_pnl_proxy}`, "OOS", "no lookahead");
   }
 
   row("Windows profiled", `${pr.windows||0} settled 5m windows recorded`, String(pr.windows||0), "grows every window");
@@ -514,6 +520,11 @@ function renderLearning(d){
   if (waTxt)
     row("Eventual winner's ask (avg)", waTxt + " — lower early = market needs time to price the locked minute", "market lag");
 
+  const regStats = st.regime_stats || {};
+  for (const [rk,rv] of Object.entries(regStats)){
+    if (!rv || !rv.n) continue;
+    row(`Regime · ${rk}`, `${rv.n} profiled windows · empirical direction accuracy ${rv.accuracy!=null ? (rv.accuracy*100).toFixed(0)+'%' : '—'}`, rv.accuracy!=null ? (rv.accuracy*100).toFixed(0)+'%' : '—', "regime-specific threshold");
+  }
   const buckets = st.fair_buckets || {};
   const bKeys = Object.keys(buckets).sort();
   if (bKeys.length){

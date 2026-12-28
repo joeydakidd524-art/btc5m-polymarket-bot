@@ -403,6 +403,110 @@ def timed_call(kind, fn, *args, **kwargs):
         raise
 
 
+def regime_from_profile(profile):
+    ptb = profile.get("priceToBeat") or 0
+    rng = profile.get("range_final")
+    if not ptb or rng is None:
+        return "unknown"
+    bps = (float(rng) / float(ptb)) * 10000
+    if bps < 5:
+        return "low_vol"
+    if bps < 15:
+        return "mid_vol"
+    return "high_vol"
+
+
+def calibration_brier_report(verdicts=None, resolutions=None):
+    """Calibration/Brier report from verdict probabilities vs outcomes."""
+    verdicts = _load_jsonl(LOG_DIR / "verdicts.jsonl") if verdicts is None else verdicts
+    resolutions = _load_jsonl(LOG_DIR / "resolutions.jsonl") if resolutions is None else resolutions
+    res = {r["market_slug"]: (r["priceToBeat"], r["settlementPrice"]) for r in resolutions}
+    buckets = {}
+    brier_sum = n = 0
+    for v in verdicts:
+        r = res.get(v.get("market_slug"))
+        fair = v.get("fair_up")
+        if not r or fair is None:
+            continue
+        ptb, settle = r
+        outcome = 1.0 if settle >= ptb - 1e-9 else 0.0
+        p = float(fair)
+        brier_sum += (p - outcome) ** 2
+        n += 1
+        k = str(min(9, max(0, int(p * 10))))
+        b = buckets.setdefault(k, {"n": 0, "sum_p": 0.0, "sum_o": 0.0, "brier_sum": 0.0})
+        b["n"] += 1; b["sum_p"] += p; b["sum_o"] += outcome; b["brier_sum"] += (p - outcome) ** 2
+    out = {}
+    for k, b in sorted(buckets.items(), key=lambda kv: int(kv[0])):
+        out[k] = {"n": b["n"],
+                  "avg_predicted_up": round(b["sum_p"] / b["n"], 4),
+                  "empirical_up": round(b["sum_o"] / b["n"], 4),
+                  "brier": round(b["brier_sum"] / b["n"], 4)}
+    return {"samples": n, "brier": round(brier_sum / n, 4) if n else None,
+            "buckets": out,
+            "note": "Lower Brier is better (0 perfect, 0.25 coin-flip). Buckets compare predicted vs actual UP rate."}
+
+
+def walk_forward_backtest(window_n=60, step=20, min_train=40):
+    """Walk-forward backtest over resolved windows (no lookahead).
+
+    For each fold: train on prior windows only, test on next window_n windows.
+    Uses locked verdict fair_up as the prediction and realized outcome as label.
+    """
+    profiles = _load_jsonl(LOG_DIR / "window_profiles.jsonl")
+    rows = [p for p in profiles if p.get("outcome_up") is not None and p.get("lock_fair_up") is not None]
+    rows.sort(key=lambda r: r.get("window_start", 0))
+    folds = []
+    for start in range(min_train, max(min_train, len(rows) - window_n + 1), step):
+        train = rows[:start]
+        test = rows[start:start + window_n]
+        if len(test) < 10:
+            continue
+        # train calibration: bucket empirical
+        buckets = {}
+        for p in train:
+            k = str(min(9, max(0, int(float(p["lock_fair_up"]) * 10))))
+            b = buckets.setdefault(k, {"n": 0, "ups": 0})
+            b["n"] += 1; b["ups"] += 1 if p["outcome_up"] else 0
+        def calibrated(p):
+            k = str(min(9, max(0, int(float(p["lock_fair_up"]) * 10))))
+            b = buckets.get(k)
+            if not b or b["n"] < 10:
+                return float(p["lock_fair_up"])
+            # shrink
+            raw = b["ups"] / b["n"]
+            return (b["n"] * raw + 10 * float(p["lock_fair_up"])) / (b["n"] + 10)
+        n = correct = 0
+        brier = 0.0
+        pnl_proxy = 0.0
+        for p in test:
+            pred = calibrated(p)
+            outcome = 1.0 if p["outcome_up"] else 0.0
+            brier += (pred - outcome) ** 2
+            n += 1
+            pred_up = pred >= 0.5
+            correct += 1 if pred_up == bool(p["outcome_up"]) else 0
+            # proxy: only "trade" when confidence is high
+            if abs(pred - 0.5) >= 0.15:
+                won = pred_up == bool(p["outcome_up"])
+                pnl_proxy += 0.9 if won else -1.0
+        folds.append({"train_n": len(train), "test_n": n,
+                      "accuracy": round(correct / n, 4) if n else None,
+                      "brier": round(brier / n, 4) if n else None,
+                      "selective_pnl_proxy": round(pnl_proxy, 2)})
+    summary = {}
+    if folds:
+        summary = {
+            "folds": len(folds),
+            "avg_accuracy": round(sum(f["accuracy"] for f in folds) / len(folds), 4),
+            "avg_brier": round(sum(f["brier"] for f in folds) / len(folds), 4),
+            "avg_selective_pnl_proxy": round(sum(f["selective_pnl_proxy"] for f in folds) / len(folds), 2),
+        }
+    return {"windows_used": len(rows), "min_train": min_train, "window_n": window_n, "step": step,
+            "folds": folds, "summary": summary,
+            "note": "Walk-forward only: each fold tests on windows after training windows. PnL proxy is illustrative, not real fills."}
+
+
 def deployment_status():
     """Forward-test / micro-live readiness report (paper-first)."""
     trades = _load_jsonl(LOG_DIR / "paper_trades.jsonl")
@@ -427,6 +531,8 @@ def deployment_status():
         cur = v.get("paid_at_lock")
         if cur is not None and t.get("paid_price") is not None:
             slips.append(float(cur) - float(t["paid_price"]))
+    cal = calibration_brier_report(verdicts, resolutions)
+    wf = walk_forward_backtest()
     return {
         "stage": "paper_forward_test" if not live_orders else "micro_live",
         "paper_trades_total": len(trades),
@@ -443,6 +549,9 @@ def deployment_status():
         "slippage_avg": round(sum(slips) / len(slips), 4) if slips else None,
         "live_orders": len(live_orders),
         "blocked_orders": len(blocked),
+        "brier": cal.get("brier"),
+        "calibration": cal,
+        "walk_forward": wf.get("summary"),
         "micro_live_guards": {
             "POLYMARKET_LIVE_TRADING": os.environ.get("POLYMARKET_LIVE_TRADING") == "1",
             "POLYMARKET_MICRO_LIVE_CONFIRMED": os.environ.get("POLYMARKET_MICRO_LIVE_CONFIRMED") == "1",
@@ -578,8 +687,21 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
                   "projected_settlement_corrected": ptb + diff,
                   "diff_vs_published_ptb": proj["projected_settlement"] - ptb})
 
+    # Regime (volatility) for regime-specific thresholds.
+    regime = "unknown"
+    try:
+        if candles and ptb:
+            recent = [float(c["close"]) for c in candles[-60:]]
+            if len(recent) >= 10:
+                rng = max(recent) - min(recent)
+                bps = (rng / float(ptb)) * 10000
+                regime = "low_vol" if bps < 5 else "mid_vol" if bps < 15 else "high_vol"
+    except Exception:
+        regime = "unknown"
+    debug["regime"] = regime
+
     # Strategy A: full-window projection, confidence-gated (no time lock).
-    if TRADE_REMAINING_MIN <= remaining <= TRADE_REMAINING_MAX and vol_ok:
+    if TRADE_REMAINING_MIN <= remaining <= TRADE_REMAINING_MAX:
         sides = []
         if ask is not None:
             sides.append(("YES", fair_up, ask))
@@ -588,10 +710,11 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
         for side, fair, paid in sides:
             debug[f"edge_{side}"] = round(fair - paid, 4)
         conf, conf_reason = trade_confidence(debug, learned, remaining)
-        req = required_confidence(remaining, learned)
+        req = required_confidence(remaining, learned, regime=regime)
         debug.update({"confidence": conf, "confidence_required": req,
                       "confidence_reason": conf_reason,
-                      "horizon": horizon_bucket(remaining)})
+                      "horizon": horizon_bucket(remaining),
+                      "regime": regime})
         for side, fair, paid in sides:
             edge = fair - paid
             agree = True if proj.get("recon_used") else \
@@ -619,9 +742,10 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
     else:
         conf, conf_reason = trade_confidence(debug, learned, remaining)
         debug.update({"confidence": conf,
-                      "confidence_required": required_confidence(remaining, learned),
+                      "confidence_required": required_confidence(remaining, learned, regime=regime),
                       "confidence_reason": conf_reason,
-                      "horizon": horizon_bucket(remaining)})
+                      "horizon": horizon_bucket(remaining),
+                      "regime": regime})
 
     # Strategy B: docs example cheap YES (kept simple; still paper-only).
     if ask is not None and ask <= CHEAP_YES_MAX_ASK and remaining >= 30:
@@ -1022,6 +1146,18 @@ def compute_learned(profiles, verdicts=None, resolutions=None):
             if h["high_conf_n"] else None,
         }
 
+    regime_stats = {}
+    for p in profiles or []:
+        reg = regime_from_profile(p)
+        rs = regime_stats.setdefault(reg, {"n": 0, "correct": 0, "pnl_wins": 0})
+        rs["n"] += 1
+        fair = p.get("lock_fair_up")
+        if fair is not None and p.get("outcome_up") is not None:
+            pred_up = float(fair) >= 0.5
+            rs["correct"] += 1 if pred_up == bool(p["outcome_up"]) else 0
+    out_regimes = {k: {"n": v["n"], "accuracy": round(v["correct"] / v["n"], 4) if v["n"] else None}
+                   for k, v in regime_stats.items()}
+
     return {
         "profiles_windows": len(profiles or []),
         "sigma_samples": n_sig,
@@ -1030,6 +1166,7 @@ def compute_learned(profiles, verdicts=None, resolutions=None):
         if n_sig >= SIGMA_MIN_SAMPLES else 1.0,
         "fair_buckets": out_buckets,
         "horizons": out_horizons,
+        "regime_stats": out_regimes,
         "min_samples": {"sigma": SIGMA_MIN_SAMPLES, "fair_bucket": FAIR_BUCKET_MIN_SAMPLES,
                         "confidence": CONFIDENCE_MIN_SAMPLES},
     }
@@ -1084,13 +1221,14 @@ def trade_confidence(debug, learned, remaining_s):
     return round(score, 4), reason
 
 
-def required_confidence(remaining_s, learned):
+def required_confidence(remaining_s, learned, regime=None):
     """Minimum confidence required to place a paper trade.
 
     No time limit: early trades are allowed, but they require stronger
     historical evidence. As the window matures, the required confidence
     eases modestly because more of the 5-minute chart is known — but it
     never drops to "guess".
+    Regime-specific: high volatility requires more confidence.
     """
     learned = learned or {}
     profiles = int(learned.get("profiles_windows") or 0)
@@ -1107,7 +1245,17 @@ def required_confidence(remaining_s, learned):
         base = 0.66
     else:             # final minute
         base = 0.62
-    return round(clamp(base - maturity_bonus, 0.58, 0.90), 4)
+    regime_adj = {"low_vol": -0.02, "mid_vol": 0.0, "high_vol": 0.05, "unknown": 0.0}.get(regime or "unknown", 0.0)
+    # If we have regime-specific historical accuracy, nudge slightly.
+    regimes = (learned.get("regime_stats") or {})
+    rs = regimes.get(regime or "", {})
+    if rs.get("n", 0) >= 30 and rs.get("accuracy") is not None:
+        acc = float(rs["accuracy"])
+        if acc >= 0.60:
+            regime_adj -= 0.02
+        elif acc < 0.52:
+            regime_adj += 0.03
+    return round(clamp(base + regime_adj - maturity_bonus, 0.58, 0.92), 4)
 
 
 def load_learned_state():
@@ -1324,12 +1472,16 @@ def main():
     ap.add_argument("--report", action="store_true", help="summarise paper-trading P&L")
     ap.add_argument("--forward-test", action="store_true",
                     help="show paper forward-test / micro-live readiness status")
+    ap.add_argument("--walk-forward", action="store_true",
+                    help="walk-forward backtest report (no lookahead)")
     ap.add_argument("--max-windows", type=int, default=None)
     a = ap.parse_args()
     if a.report:
         report()
     elif a.forward_test:
         print(json.dumps(deployment_status(), indent=2))
+    elif a.walk_forward:
+        print(json.dumps(walk_forward_backtest(), indent=2))
     elif a.once:
         run_once()
     else:
