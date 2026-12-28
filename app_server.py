@@ -320,16 +320,11 @@ def live_snapshot():
     start = bot.window_start()
     now = int(time.time())
     market = bot.fetch_market(start, timeout=GATEWAY_TIMEOUT)
-    if not market:
-        return {"error": "current market not found", "window_start": start,
-                "window_end": start + 300, "now": now,
-                "remaining_s": max(0, start + 300 - now)}
-    apt = market.get("assetPriceTerms") or {}
-    bid, ask = bot.get_bid_ask(market, timeout=GATEWAY_TIMEOUT)
-    candles = bot.fetch_brti_candles(start - 180, now,
-                                     timeout=GATEWAY_TIMEOUT)
-    signals, debug = bot.evaluate_window(start, market, bid, ask, candles, now,
-                                         learned=bot.load_learned_state())
+    # Always fetch candles so the new chart shows immediately, even if market metadata lags.
+    try:
+        candles = bot.fetch_brti_candles(start - 180, now, timeout=GATEWAY_TIMEOUT)
+    except Exception:
+        candles = []
     ticks = bot.reconstruct_ticks(candles)
     if ticks:
         series = [{"t": t, "c": round(v, 2)} for t, v in sorted(ticks.items())
@@ -337,6 +332,22 @@ def live_snapshot():
     else:
         series = [{"t": int(c["timestamp"]), "c": float(c["close"])}
                   for c in candles if int(c["timestamp"]) >= start]
+
+    if not market:
+        # Still provide chart/series during early rollover while market appears.
+        cur = None
+        if series:
+            cur = series[-1]["c"]
+        return {"error": "market starting… loading live chart",
+                "window_start": start, "window_end": start + 300, "now": now,
+                "remaining_s": max(0, start + 300 - now),
+                "series": series, "current_brti": cur,
+                "price_to_beat": None}
+
+    apt = market.get("assetPriceTerms") or {}
+    bid, ask = bot.get_bid_ask(market, timeout=GATEWAY_TIMEOUT)
+    signals, debug = bot.evaluate_window(start, market, bid, ask, candles, now,
+                                         learned=bot.load_learned_state())
     return {
         "window_start": start, "window_end": start + 300, "now": now,
         "remaining_s": start + 300 - now,

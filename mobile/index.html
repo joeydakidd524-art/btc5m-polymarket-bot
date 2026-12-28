@@ -453,7 +453,7 @@ function render(d){
   setClockWindow(live.window_start, live.window_end);
   tickClock();
 
-  if (live.error){
+  if (live.error && !(live.series && live.series.length)){
     $("diffNote").textContent = live.error;
     $("chart").style.opacity = ".4";
     const sb = $("signalBox");
@@ -467,8 +467,11 @@ function render(d){
     const t = ts => fmtETShort(ts);
     $("windowTimes").textContent = t(live.window_start) + " – " + t(live.window_end) + " ET (New York)";
     $("windowStatus").textContent = expired
-      ? "new window…" : (live.status||"").replace("MARKET_STATUS_","");
+      ? "new window…" : ((live.status||"").replace("MARKET_STATUS_","") || (live.error ? "loading…" : ""));
 
+    if (live.error){
+      $("diffNote").textContent = live.error + " (chart is live)";
+    }
     renderVerdict(live);
 
     const diff = live.projected_settlement_corrected != null && live.price_to_beat != null
