@@ -270,19 +270,29 @@ def whale_watch(force=False):
     trades = bot.fetch_binance_trades(limit=200)
     flow = bot.whale_flow_summary(trades)
     depth = bot.fetch_binance_depth(limit=20)
+    futures_taker = bot.fetch_futures_taker_ratio(period="5m")
     # simple alert the bot/UI can use
     alert = None
     buy_pct = flow.get("buy_pct", 50.0)
     whales = flow.get("whales") or []
     big = [w for w in whales if (w.get("quote_usd") or 0) >= 50000]
+    taker_bias = (futures_taker or {}).get("bias")
+    taker_ratio = (futures_taker or {}).get("buy_sell_ratio")
     if big and buy_pct >= 60:
         alert = {"level": "high", "text": f"Large buy-side whale activity ({len(big)} big trades, {buy_pct:.0f}% buy flow)."}
     elif big and buy_pct <= 40:
         alert = {"level": "high", "text": f"Large sell-side whale activity ({len(big)} big trades, {buy_pct:.0f}% buy flow)."}
     elif buy_pct >= 65:
-        alert = {"level": "medium", "text": f"Strong buy pressure ({buy_pct:.0f}% buy flow)."}
+        alert = {"level": "medium", "text": f"Strong aggressive buy flow ({buy_pct:.0f}% taker buys)."}
     elif buy_pct <= 35:
-        alert = {"level": "medium", "text": f"Strong sell pressure ({buy_pct:.0f}% buy flow)."}
+        alert = {"level": "medium", "text": f"Strong aggressive sell flow ({buy_pct:.0f}% taker buys)."}
+    # futures taker confirmation/context
+    if futures_taker and taker_bias in ("aggressive buys", "aggressive sells"):
+        extra = f" Futures 5m taker ratio {taker_ratio} ({taker_bias})."
+        if alert:
+            alert["text"] = alert["text"] + extra
+        else:
+            alert = {"level": "low", "text": f"Futures 5m taker flow: {taker_bias} (ratio {taker_ratio})."}
     data = {
         "n": flow.get("n", 0),
         "median_qty": flow.get("median_qty"),
@@ -294,8 +304,9 @@ def whale_watch(force=False):
         "whales": whales,
         "largest": flow.get("largest", []),
         "depth": depth,
+        "futures_taker": futures_taker,
         "alert": alert,
-        "source": "Binance public spot (trades + depth)",
+        "source": "Binance public spot (trades + depth) + futures taker ratio",
         "updated_at": int(now),
     }
     with _WHALE_LOCK:

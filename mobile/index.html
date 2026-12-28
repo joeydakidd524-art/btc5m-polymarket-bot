@@ -151,11 +151,14 @@
 <section class="card" aria-label="Whale watch">
   <h2>Whale watch — Bitcoin big-money movement</h2>
   <p class="note" id="whaleNote">Watching recent BTC spot trades and order book pressure.</p>
+  <p class="note">Why this matters: aggressive taker buy/sell orders (spot or futures) can create sharp 5-minute wicks and fast moves.</p>
   <div class="grid" id="whaleStats">
     <div class="stat"><div class="k">Buy flow</div><div class="v" id="whaleBuy">—</div></div>
     <div class="stat"><div class="k">Sell flow</div><div class="v" id="whaleSell">—</div></div>
     <div class="stat"><div class="k">Net flow</div><div class="v" id="whaleNet">—</div></div>
     <div class="stat"><div class="k">Order book</div><div class="v" id="whaleBook">—</div></div>
+    <div class="stat"><div class="k">Aggressive taker (spot)</div><div class="v" id="whaleTakerSpot">—</div></div>
+    <div class="stat"><div class="k">Futures taker (5m)</div><div class="v" id="whaleTakerFut">—</div></div>
   </div>
   <div id="whaleAlert" class="signal wait" style="margin-top:12px">No whale alert right now.</div>
   <div id="whaleList" style="margin-top:10px"><p class="note">Loading recent trades…</p></div>
@@ -545,8 +548,20 @@ function renderWhaleWatch(d){
   if (depth) set("whaleBook", `${depth.bid_pct}% bids / ${(100-depth.bid_pct).toFixed(1)}% asks`, depth.imbalance==="bids stronger"?"up":depth.imbalance==="asks stronger"?"down":"");
   else set("whaleBook", "—", "");
 
+  // Aggressive taker flow: buys/sells that hit the market (can create sharp 5m wicks)
+  const spotBias = buyPct >= 55 ? "buys leading" : buyPct <= 45 ? "sells leading" : "balanced";
+  set("whaleTakerSpot", `${buyPct.toFixed(0)}% buys`, buyPct>=55?"up":buyPct<=45?"down":"");
+  const fut = w.futures_taker || null;
+  if (fut){
+    const r = Number(fut.buy_sell_ratio || 0);
+    const cls = r>=1.05?"up":r<=0.95?"down":"";
+    set("whaleTakerFut", `${r.toFixed(2)} (${fut.bias||"balanced"})`, cls);
+  } else {
+    set("whaleTakerFut", "unavailable", "");
+  }
+
   const note = $("whaleNote");
-  if (note) note.textContent = `Watching ${w.n} recent BTC spot trades (median size ${w.median_qty ?? "—"} BTC). Net flow: ${w.pressure || "balanced"}. Source: ${w.source || "Binance public"}.`;
+  if (note) note.textContent = `Watching ${w.n} recent BTC spot trades (median size ${w.median_qty ?? "—"} BTC). Aggressive taker flow: ${spotBias}. Net flow: ${w.pressure || "balanced"}. Source: ${w.source || "Binance public"}.`;
 
   const alertEl = $("whaleAlert");
   if (alertEl){

@@ -231,6 +231,30 @@ def fetch_binance_depth(symbol="BTCUSDT", limit=20, timeout=10):
     }
 
 
+def fetch_futures_taker_ratio(symbol="BTCUSDT", period="5m", timeout=10):
+    """Aggressive taker buy/sell ratio from Binance futures (public).
+    Values > 1 mean aggressive taker buys dominate; < 1 means sells dominate."""
+    url = f"https://fapi.binance.com/futures/data/takerlongshortRatio?symbol={symbol}&period={period}&limit=1"
+    try:
+        data = http_get_json(url, timeout=timeout)
+    except Exception:
+        return None
+    row = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else None)
+    if not isinstance(row, dict):
+        return None
+    try:
+        ratio = float(row.get("buySellRatio"))
+    except (TypeError, ValueError):
+        return None
+    return {
+        "buy_sell_ratio": round(ratio, 4),
+        "buy_vol": float(row.get("buyVol", 0) or 0),
+        "sell_vol": float(row.get("sellVol", 0) or 0),
+        "period": period,
+        "bias": "aggressive buys" if ratio >= 1.05 else ("aggressive sells" if ratio <= 0.95 else "balanced"),
+    }
+
+
 def fetch_market(start, timeout=20):
     event_slug, _ = slugs_for(start)
     d = http_get_json(f"{GATEWAY}/events/slug/{event_slug}", timeout=timeout)
@@ -1492,6 +1516,9 @@ def run_loop(max_windows=None):
                     try:
                         wtr = fetch_binance_trades(limit=200)
                         whale_flow = whale_flow_summary(wtr)
+                        fut = fetch_futures_taker_ratio(period="5m")
+                        if fut:
+                            whale_flow["futures_taker"] = fut
                         last_whale = now
                         bp = whale_flow.get("buy_pct", 50)
                         big = [w for w in (whale_flow.get("whales") or []) if (w.get("quote_usd") or 0) >= 50000]
@@ -1501,12 +1528,18 @@ def run_loop(max_windows=None):
                         elif bp >= 65 or bp <= 35:
                             side = "BUY" if bp >= 65 else "SELL"
                             print(f"WHALE FLOW {side}: buy flow {bp:.0f}%, net ${whale_flow.get('net_usd',0):+.0f}", flush=True)
+                        if fut and fut.get("bias") in ("aggressive buys", "aggressive sells"):
+                            print(f"FUTURES TAKER 5m: {fut['bias']} (ratio {fut.get('buy_sell_ratio')})", flush=True)
                     except Exception:
                         pass
                 if whale_flow:
                     debug["whale_pressure"] = whale_flow.get("pressure")
                     debug["whale_buy_pct"] = whale_flow.get("buy_pct")
                     debug["whale_net_usd"] = whale_flow.get("net_usd")
+                    ft = whale_flow.get("futures_taker") or {}
+                    if ft:
+                        debug["futures_taker_ratio"] = ft.get("buy_sell_ratio")
+                        debug["futures_taker_bias"] = ft.get("bias")
                 if debug.get("fair_up") is not None:
                     snaps_by_window.setdefault(start, []).append(
                         {"window_start": start, "ts": now,
