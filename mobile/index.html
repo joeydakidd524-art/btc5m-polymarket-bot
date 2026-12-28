@@ -345,7 +345,7 @@ function tickClock(){
     $("progress").style.width = "100%";
     $("windowStatus").textContent = "new window…";
     $("chart").style.opacity = ".3";
-    if (Date.now() - lastRefreshAt > 700) refresh(true, "rollover");
+    if (Date.now() - lastRefreshAt > 1500) refresh(true, "rollover");
     return;
   }
   const rem = Math.max(0, Math.round(clockEnd - now));

@@ -138,6 +138,16 @@ two-tap confirm), and the read-only settings table.
 
 Notes:
 
+- **Live self-refresh / background resume:** `app_server.py` refreshes the
+  current window every ~2 s on its own (even with no client polling), never
+  caches across a 5m window rollover, and pushes snapshots over
+  `GET /api/stream` (SSE). The dashboard ticks its countdown from the server
+  clock locally, rolls to the new window automatically, and uses a
+  timeout-guarded poll watchdog as SSE fallback. On Android, leaving the app
+  pauses WebView timers (`pauseTimers()`); `MainActivity.onResume()` calls
+  `window.btc5mResume()` to force an immediate fresh snapshot and reconnect
+  the stream (reloading the page for older APKs), so returning to the app
+  never leaves you staring at the chart from the window you left.
 - The server binds to `127.0.0.1` only — same phone. `BOT_APP_HOST=0.0.0.0`
   exposes it on your LAN with **no authentication**; never expose it to the internet.
 - The paper bot keeps running in the background after you close the app;

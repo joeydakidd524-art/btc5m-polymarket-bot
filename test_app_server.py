@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -36,7 +37,7 @@ class TestStatus(unittest.TestCase):
         with mock.patch.object(bot, "fetch_market", return_value=self.market), \
              mock.patch.object(bot, "fetch_bbo", return_value=(0.80, 0.82)), \
              mock.patch.object(bot, "fetch_brti_candles",
-                               side_effect=lambda f, t: fake_candles(self.start)):
+                               side_effect=lambda f, t, timeout=20: fake_candles(self.start)):
             d = app.status_snapshot(force=True)
         live = d["live"]
         self.assertEqual(live["price_to_beat"], 100.0)
@@ -195,68 +196,71 @@ class TestSelfRefresh(unittest.TestCase):
         }
 
     def _patch_gateway(self):
-        return (
+        patches = [
             mock.patch.object(bot, "fetch_market", return_value=self.market),
             mock.patch.object(bot, "fetch_bbo", return_value=(0.80, 0.82)),
             mock.patch.object(bot, "fetch_brti_candles",
-                              side_effect=lambda f, t: fake_candles(self.start)),
-        )
+                              side_effect=lambda f, t, timeout=20: fake_candles(self.start)),
+        ]
+        mocks = [p.start() for p in patches]
+        self.addCleanup(lambda: [p.stop() for p in reversed(patches)])
+        return mocks
 
     def test_cache_never_reuses_previous_window(self):
-        p = self._patch_gateway()
-        with p[0], p[1], p[2]:
-            first = app.status_snapshot(force=True)
-            self.assertEqual(first["live"]["window_start"], self.start)
-            # Same window -> cache hit (no extra gateway calls)
-            self.assertIs(app.status_snapshot(), first)
-            # New 5m window -> must not serve the old window's chart
-            with mock.patch.object(bot, "window_start", return_value=self.start + 300):
-                second = app.status_snapshot()
-            self.assertIsNot(second, first)
-            self.assertNotEqual(second["server_time"], 0)
+        fm, _, _ = self._patch_gateway()
+        first = app.status_snapshot(force=True)
+        self.assertEqual(first["live"]["window_start"], self.start)
+        # Same window -> cache hit (no extra gateway calls)
+        self.assertIs(app.status_snapshot(), first)
+        self.assertEqual(fm.call_count, 1)
+        # New 5m window -> must not serve the old window's chart
+        with mock.patch.object(bot, "window_start", return_value=self.start + 300):
+            second = app.status_snapshot()
+        self.assertIsNot(second, first)
+        self.assertEqual(second["live"]["window_start"], self.start + 300)
 
     def test_bounded_gateway_timeout_and_force_refresh(self):
-        p = self._patch_gateway()
-        with p[0], p[1], p[2]:
-            first = app.status_snapshot(force=True)
-            self.assertIs(app.status_snapshot(), first)
-            forced = app.status_snapshot(force=True)
-            self.assertIsNot(forced, first)
-            p[0].assert_called_with(self.start, timeout=app.GATEWAY_TIMEOUT)
-            p[1].assert_called_with(self.market["slug"], timeout=app.GATEWAY_TIMEOUT)
+        fm, fb, _ = self._patch_gateway()
+        first = app.status_snapshot(force=True)
+        self.assertIs(app.status_snapshot(), first)
+        forced = app.status_snapshot(force=True)
+        self.assertIsNot(forced, first)
+        fm.assert_called_with(self.start, timeout=app.GATEWAY_TIMEOUT)
+        fb.assert_called_with(self.market["slug"], timeout=app.GATEWAY_TIMEOUT)
 
     def test_background_refresh_and_sse_stream(self):
-        p = self._patch_gateway()
-        with p[0], p[1], p[2]:
-            stop = threading.Event()
-            t = threading.Thread(target=app.background_refresh, args=(stop,), daemon=True)
-            t.start()
-            deadline = time.time() + 5
-            while app._cache["data"] is None and time.time() < deadline:
-                time.sleep(0.05)
-            stop.set()
-            t.join(timeout=2)
-            self.assertIsNotNone(app._cache["data"])
+        self._patch_gateway()
+        stop = threading.Event()
+        t = threading.Thread(target=app.background_refresh, args=(stop,), daemon=True)
+        t.start()
+        deadline = time.time() + 5
+        while app._cache["data"] is None and time.time() < deadline:
+            time.sleep(0.05)
+        stop.set()
+        t.join(timeout=2)
+        self.assertIsNotNone(app._cache["data"])
 
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
-            port = srv.server_address[1]
-            th = threading.Thread(target=srv.serve_forever, daemon=True)
-            th.start()
-            try:
-                import socket
-                with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
-                    sock.settimeout(5)
-                    sock.sendall(b"GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-                    buf = b""
-                    while b"event: snapshot" not in buf or b"\r\n\r\n" not in buf.split(b"event: snapshot")[1]:
-                        chunk = sock.recv(65536)
-                        if not chunk:
-                            break
-                        buf += chunk
-                    self.assertIn(b"event: snapshot", buf)
-                    self.assertIn(b"window_start", buf)
-            finally:
-                srv.shutdown()
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            import socket
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.settimeout(5)
+                sock.sendall(b"GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                buf = b""
+                while not (b"event: snapshot" in buf and
+                           b"data: " in buf.split(b"event: snapshot", 1)[1] and
+                           b"\n\n" in buf.split(b"event: snapshot", 1)[1]):
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                self.assertIn(b"event: snapshot", buf)
+                self.assertIn(b"window_start", buf)
+        finally:
+            srv.shutdown()
 
 
 if __name__ == "__main__":
