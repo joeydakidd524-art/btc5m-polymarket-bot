@@ -32,8 +32,8 @@ BOT_OUT = LOGS / "bot.out"
 sys.path.insert(0, str(BASE))
 import btc5m_bot as bot  # noqa: E402
 
-HOST = os.environ.get("BOT_APP_HOST", "127.0.0.1")
-PORT = int(os.environ.get("BOT_APP_PORT", "8765"))
+PORT = int(os.environ.get("PORT", os.environ.get("BOT_APP_PORT", "8765")))
+HOST = os.environ.get("BOT_APP_HOST", "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
 CACHE_SECONDS = 2        # max staleness of a cached status snapshot
 BACKGROUND_REFRESH_SECONDS = 2
 STREAM_SECONDS = 2       # SSE push cadence (background loop refreshes at same rate)

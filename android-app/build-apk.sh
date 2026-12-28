@@ -13,6 +13,17 @@ mkdir -p "$OUT_DIR" "$WORK/src/com/btc5mpaperbot/app" "$WORK/assets" \
          "$WORK/res/values" "$WORK/res/xml" "$WORK/classes" "$WORK/dex"
 cp -r "$ROOT/res/." "$WORK/res/"
 cp "$BOT/mobile/index.html" "$WORK/assets/index.html"
+# Optional: bake a hosted server URL into the APK (no user setup).
+# Example: SERVER_URL=https://your-bot.onrender.com bash android-app/build-apk.sh
+if [ -n "${SERVER_URL:-}" ]; then
+  python3 - <<PY2
+p='$WORK/assets/index.html'
+s=open(p).read()
+s=s.replace('window.BTC5M_SERVER_URL ||', 'window.BTC5M_SERVER_URL || ' + repr("${SERVER_URL}") + ' ||', 1)
+open(p,'w').write(s)
+print('baked SERVER_URL')
+PY2
+fi
 cp "$BOT/mobile/icon-192.png" "$WORK/assets/icon-192.png"
 cp "$BOT/mobile/apple-touch-icon.png" "$WORK/assets/apple-touch-icon.png"
 cp "$ROOT/offline.html" "$WORK/assets/offline.html"

@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: btc5m-polymarket-bot
+    env: python
+    plan: free
+    buildCommand: "echo no-build"
+    startCommand: "python3 app_server.py"
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11

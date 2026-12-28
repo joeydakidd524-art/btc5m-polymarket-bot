@@ -233,6 +233,15 @@
   <summary>Settings (read-only) <span class="sub">tap to expand</span></summary>
   <div class="inner">
   <table id="settingsTable"><tbody></tbody></table>
+  <div class="card" style="margin:10px 0 0;padding:12px;background:#10141d">
+    <h2 style="margin-bottom:8px">Server connection (for shared APK)</h2>
+    <p class="note" style="margin-bottom:8px">Leave empty for this device's local server. To make the APK work for anyone, deploy the backend and paste its URL here (example: https://your-bot.onrender.com).</p>
+    <div style="display:flex;gap:8px">
+      <input id="serverUrlInput" type="url" placeholder="https://your-server.example.com" style="flex:1;min-width:0;background:#0b0f16;color:#e8ecf3;border:1px solid #2a3242;border-radius:10px;padding:10px 12px;font-size:13px" />
+      <button id="saveServerBtn" class="act start" style="flex:0 0 auto">Save</button>
+    </div>
+    <p class="note" id="serverUrlNote" style="margin-top:8px"></p>
+  </div>
   <p class="note">Enforced in <b>btc5m_bot.py</b>. Editing these values is a code change on purpose — live parameters should never change by accident from a phone tap.</p>
   </div>
 </details>
@@ -258,7 +267,9 @@ function fmtTsET(ts){
   return d.toLocaleTimeString("en-US", {timeZone:ET_ZONE, hour:"numeric", minute:"2-digit", second:"2-digit", hour12:true});
 }
 // Web/PWA: same-origin API. Android APK: shell is file://, API is the local server.
-const API_BASE = location.protocol === "file:" ? "http://127.0.0.1:8765" : "";
+const DEFAULT_SERVER = (window.BTC5M_SERVER_URL || localStorage.getItem("btc5m_server_url") || "").trim().replace(/\/$/,"");
+
+function getApiBase(){ return (localStorage.getItem("btc5m_server_url") || window.BTC5M_SERVER_URL || (location.protocol==="file:"?"http://127.0.0.1:8765":"")).trim().replace(/\/$/,""); }
 const fmt$ = (v, d=2) => v == null ? "—" : "$" + Number(v).toLocaleString(undefined,{minimumFractionDigits:d, maximumFractionDigits:d});
 const fmt2 = v => v == null ? "—" : Number(v).toFixed(2);
 let lastLive = null, lastRemaining = 999, stopArmed = false, stopTimer = null;
@@ -756,7 +767,7 @@ function refresh(force=false){
   const controller = new AbortController();
   const timer = setTimeout(()=>controller.abort(), 9000);
   const started = Date.now();
-  const url = API_BASE + "/api/status" + (force ? "?force=1" : "");
+  const url = getApiBase() + "/api/status" + (force ? "?force=1" : "");
   const job = fetch(url, {cache:"no-store", signal:controller.signal})
     .then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
     .then(d => {
@@ -778,14 +789,14 @@ function refresh(force=false){
 }
 
 async function post(path){
-  const r = await fetch(API_BASE + path, {method:"POST"});
+  const r = await fetch(getApiBase() + path, {method:"POST"});
   return r.json();
 }
 $("botPill").onclick = async () => {
   const pill = $("botPill");
   try {
     pill.disabled = true;
-    const st = await fetch(API_BASE + "/api/status", {cache:"no-store"}).then(r=>r.json());
+    const st = await fetch(getApiBase() + "/api/status", {cache:"no-store"}).then(r=>r.json());
     const running = !!(st.bot && st.bot.running);
     if (!running){
       try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission(); } catch(e){}
@@ -829,7 +840,7 @@ function connectStream(){
   if (!("EventSource" in window)) return;
   try { if (stream) stream.close(); } catch(e){}
   lastStreamTry = Date.now(); streamConnected = false;
-  stream = new EventSource(API_BASE + "/api/stream");
+  stream = new EventSource(getApiBase() + "/api/stream");
   stream.onopen = ()=>{ streamConnected = true; };
   stream.addEventListener("snapshot", e => {
     try {
@@ -1062,6 +1073,24 @@ function initSwipeDeck(){
   }
   setActive(0);
 }
+function initServerSetting(){
+  const input = $("serverUrlInput");
+  const note = $("serverUrlNote");
+  if (!input) return;
+  const cur = (localStorage.getItem("btc5m_server_url") || window.BTC5M_SERVER_URL || "").trim();
+  input.value = cur;
+  note.textContent = "Current: " + (getApiBase() || "(same origin)");
+  $("saveServerBtn").onclick = () => {
+    const v = (input.value || "").trim().replace(/\/$/,"");
+    if (v) localStorage.setItem("btc5m_server_url", v);
+    else localStorage.removeItem("btc5m_server_url");
+    note.textContent = "Saved. Using: " + (getApiBase() || "(same origin)");
+    try { if (stream) stream.close(); } catch(e) {}
+    connectStream();
+    refresh(true);
+  };
+}
+initServerSetting();
 initSwipeDeck();
 initSectionReorder();
 connectStream();
