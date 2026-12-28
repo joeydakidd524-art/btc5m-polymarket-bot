@@ -377,7 +377,6 @@ def _compute_snapshot():
                 "min_edge": bot.MIN_EDGE,
                 "trade_remaining_s": [bot.TRADE_REMAINING_MIN,
                                       bot.TRADE_REMAINING_MAX],
-                "cheap_yes_max_ask": bot.CHEAP_YES_MAX_ASK,
                 "max_contracts": bot.MAX_CONTRACTS,
                 "fee_rebate_keep": bot.REBATE_KEEP,
                 "taker_fee_rebate_pct": bot.TAKER_FEE_REBATE_PCT,

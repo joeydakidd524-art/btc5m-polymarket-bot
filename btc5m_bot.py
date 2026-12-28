@@ -83,10 +83,6 @@ TAKER_FEE_REBATE_PCT = float(os.environ.get("POLYMARKET_TAKER_REBATE_PCT", "0.70
 REBATE_KEEP = max(0.0, min(1.0, 1.0 - TAKER_FEE_REBATE_PCT))  # gross-fee fraction you pay
 FEE_REBATE_MODE = os.environ.get("POLYMARKET_FEE_REBATE_MODE", "us_api_promo_70pct")
 POLL_SECONDS = 5
-CHEAP_YES_MAX_ASK = 0.40        # strategy B trigger (docs example rule)
-CHEAP_NO_MAX_ASK = 0.40        # strategy C trigger: NO paid (1 - bid) <= 0.40
-FADE_Z_MIN = 2.0              # strategy D trigger: |z| at least this (overextension)
-VOL_GATE_FACTOR = 2.0         # strategy F: skip trading when current vol exceeds
                                # this × the median vol of the series
 CONFIDENCE_MIN_SAMPLES = 30     # min horizon/bucket samples before confidence is "proven"
 # ---------------------------------------------------------------

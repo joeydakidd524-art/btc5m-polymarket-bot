@@ -546,7 +546,6 @@ function render(d){
     ["Trade timing", "No time lock (full 5m window, confidence-gated)"],
     ["Confidence gate", "Historical self-learning data (horizon + calibration)"],
     ["Projection uncertainty floor", s.min_sigma_proj_usd ? fmt$(s.min_sigma_proj_usd) : "—"],
-    ["Strategy B cheap YES", s.cheap_yes_max_ask ? "ask ≤ " + fmt2(s.cheap_yes_max_ask) : "—"],
     ["Max contracts / trade", s.max_contracts ?? "—"],
     ["Taker fee / rebate", (s.taker_theta_default != null ? "θ " + s.taker_theta_default : "θ —")
       + " · rebate " + (s.taker_fee_rebate_pct != null ? (s.taker_fee_rebate_pct*100).toFixed(0) + "%" : "—")
