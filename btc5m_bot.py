@@ -1687,6 +1687,7 @@ def run_loop(max_windows=None):
     print(f"learned state: sigma x{learned.get('sigma_multiplier', 1.0)} "
           f"from {learned.get('profiles_windows', 0)} profiled windows", flush=True)
     snaps_by_window = {}
+    best_forced = {}  # market_slug -> best forced candidate (wait for peak confidence)
     windows_done = 0
     cur_start = None
     last_whale = 0
@@ -1704,6 +1705,7 @@ def run_loop(max_windows=None):
             # the previous window's get resolved/profiled in the new window.
             snaps_by_window = {k: v for k, v in snaps_by_window.items()
                                if k >= start - 300}
+            best_forced = {}
             windows_done += 1
             if max_windows and windows_done > max_windows:
                 return
@@ -1771,6 +1773,16 @@ def run_loop(max_windows=None):
                     key = (sig["strategy"], market["slug"])
                     if key in seen:
                         continue
+                    # Forced learning trades wait for peak confidence; log near window end.
+                    if sig.get("strategy") == "A_projection" and sig.get("forced_learning_trade"):
+                        prev = best_forced.get(market["slug"])
+                        score = (float(sig.get("confidence") or 0), abs(float(sig.get("fair_prob") or 0.5) - 0.5), float(sig.get("edge") or 0))
+                        prev_score = (float((prev or {}).get("confidence") or 0), abs(float((prev or {}).get("fair_prob") or 0.5) - 0.5), float((prev or {}).get("edge") or 0))
+                        if prev is None or score > prev_score:
+                            best_forced[market["slug"]] = {**sig, "market_slug": market["slug"], "window_start": start,
+                                                            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}
+                            print(f"CANDIDATE A_projection {sig['side']} paid={sig['paid_price']:.2f} fair={sig['fair_prob']:.2f} conf={sig.get('confidence')} (waiting for peak)", flush=True)
+                        continue
                     seen.add(key)
                     trade = {**sig, "market_slug": market["slug"],
                              "window_start": start,
@@ -1778,6 +1790,7 @@ def run_loop(max_windows=None):
                     _append_jsonl(LOG_DIR / "paper_trades.jsonl", trade)
                     if sig["strategy"] == "A_projection":
                         a_trades[market["slug"]] = trade
+                        best_forced.pop(market["slug"], None)
                     send_order({"marketSlug": market["slug"], "side": sig["side"],
                                 "paid_price": sig["paid_price"],
                                 "contracts": sig["contracts"]})
@@ -1789,7 +1802,19 @@ def run_loop(max_windows=None):
                 if market["slug"] not in verdicts_done and debug.get("priceToBeat") is not None:
                     a_trade = a_trades.get(market["slug"])
                     a_signal = next((s for s in signals if s["strategy"] == "A_projection"), None)
-                    # If no trade logged yet but we have model data near end, force-log one.
+                    # If no trade logged yet, use best forced candidate (peak confidence) near end.
+                    if a_trade is None and (0 < rem <= 25):
+                        cand = best_forced.get(market["slug"])
+                        if cand is not None:
+                            trade = {**cand, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}
+                            key = ("A_projection", market["slug"])
+                            if key not in seen:
+                                seen.add(key)
+                                _append_jsonl(LOG_DIR / "paper_trades.jsonl", trade)
+                                a_trades[market["slug"]] = trade
+                                a_trade = trade
+                                print(f"PAPER A_projection {trade['side']} paid={trade['paid_price']:.2f} fair={trade['fair_prob']:.2f} conf={trade.get('confidence')} (peak-confidence entry)", flush=True)
+                    # Final fallback: if still no trade, force-log model direction.
                     if a_trade is None and a_signal is None and (0 < rem <= 20) and debug.get("fair_up") is not None:
                         side = "YES" if debug.get("fair_up") >= 0.5 else "NO"
                         paid = debug.get("ask_yes") if side == "YES" else ((1.0 - debug["bid_yes"]) if debug.get("bid_yes") is not None else None)
