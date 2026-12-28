@@ -11,10 +11,13 @@ Extracted market facts (docs.polymarket.us, verified live 2026-12-28):
   GET gateway.polymarket.us/v1/events/slug/{slug}
   GET gateway.polymarket.us/v1/markets/{slug}/bbo
   GET gateway.polymarket.us/v1/asset-prices/history?assets=crypto:btc&bucket=ASSET_PRICE_BUCKET_1S
-- Taker fee = theta * C * p * (1-p). API promo thru 2026-12-31: theta 0.0695
-  with 70% of taker fees rebated (net theta = gross * 0.30). The market object
-  also carries feeCoefficient; we size conservatively with the gross rate
-  from the market when present and credit the rebate only in paper P&L.
+- Taker fee = theta * C * p * (1-p). Polymarket US crypto taker theta is tiered
+  (0.11 down to 0.0695); the market object carries feeCoefficient (preferred).
+  API-only promo thru 2026-12-31: 70% of taker fees rebated (net = gross*0.30).
+  Manual taker rebate tiers (US) are 3%-30% by qualifying volume. Configure via
+  POLYMARKET_TAKER_THETA_DEFAULT / POLYMARKET_TAKER_REBATE_PCT /
+  POLYMARKET_FEE_REBATE_MODE env vars. We size conservatively with gross fee
+  and credit rebate only in paper P&L.
 
 Strategies (both logged in paper; neither is verified profitable):
  A) settlement-projection: in the last 130s, project the settlement average
@@ -72,7 +75,13 @@ MIN_SIGMA_PROJ = 10.00          # USD floor for projected-settlement sigma.
                                 # stamps by up to ~$35 in fast moves (see
                                 # calibration.jsonl); floor stays conservative
                                 # until logged calibration justifies lowering.
-REBATE_KEEP = 0.30              # pay 30% of gross taker fee during 70% rebate promo
+# Fee model (Polymarket US). Market feeCoefficient is preferred when present.
+TAKER_THETA_DEFAULT = float(os.environ.get("POLYMARKET_TAKER_THETA_DEFAULT", "0.0695"))
+# Taker rebate % of gross taker fees. US API promo = 0.70 (70%) through 2026-12-31.
+# Manual taker tiers are 0.03..0.30 by qualifying volume; set 0 for no rebate.
+TAKER_FEE_REBATE_PCT = float(os.environ.get("POLYMARKET_TAKER_REBATE_PCT", "0.70"))
+REBATE_KEEP = max(0.0, min(1.0, 1.0 - TAKER_FEE_REBATE_PCT))  # gross-fee fraction you pay
+FEE_REBATE_MODE = os.environ.get("POLYMARKET_FEE_REBATE_MODE", "us_api_promo_70pct")
 POLL_SECONDS = 5
 CHEAP_YES_MAX_ASK = 0.40        # strategy B trigger (docs example rule)
 CHEAP_NO_MAX_ASK = 0.40        # strategy C trigger: NO paid (1 - bid) <= 0.40
@@ -688,7 +697,7 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None):
     """
     apt = market.get("assetPriceTerms") or {}
     ptb = _px(apt.get("priceToBeat"))
-    theta = float(market.get("feeCoefficient") or 0.0695)
+    theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
     end = start + 300
     remaining = end - now
     debug = {"remaining_s": remaining, "bid_yes": bid, "ask_yes": ask,
@@ -1329,7 +1338,7 @@ def report():
         pnl = sum(t["pnl_net_of_rebate"] for t in rows)
         wins = sum(1 for t in rows if t["outcome"] == "won")
         print(f"{strat}: n={len(rows)} wins={wins} ({wins/len(rows):.1%}) "
-              f"net P&L (after 70% rebate) ${pnl:+.2f}  "
+              f"net P&L (after {TAKER_FEE_REBATE_PCT*100:.0f}% rebate, {FEE_REBATE_MODE}) ${pnl:+.2f}  "
               f"gross-fee P&L ${sum(t['pnl_gross_fee'] for t in rows):+.2f}")
     if not done:
         print("No resolved paper trades yet — run the bot (dry) across windows first.")

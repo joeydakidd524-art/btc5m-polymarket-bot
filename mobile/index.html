@@ -180,9 +180,9 @@
 <p class="disc">
   Paper only — this app cannot place real orders. Signals are estimates from live BRTI
   data, not guarantees: $1 profit per winning window is a sizing target, and a losing
-  window loses its stake (capped at $5). Polymarket US taker-fee rebate (70%) runs
-  through Dec 31, 2026; P&amp;L here credits that rebate. Past paper results do not
-  predict live results.
+  window loses its stake (capped at $5). Default fee model: Polymarket US API taker,
+  70% rebate promo (through Dec 31, 2026); manual taker tiers (3%–30%) are configurable.
+  P&amp;L credits the configured rebate. Past paper results do not predict live results.
 </p>
 
 <script>
@@ -492,7 +492,10 @@ function render(d){
     ["Projection uncertainty floor", s.min_sigma_proj_usd ? fmt$(s.min_sigma_proj_usd) : "—"],
     ["Strategy B cheap YES", s.cheap_yes_max_ask ? "ask ≤ " + fmt2(s.cheap_yes_max_ask) : "—"],
     ["Max contracts / trade", s.max_contracts ?? "—"],
-    ["Fee rebate kept", s.fee_rebate_keep != null ? (s.fee_rebate_keep*100) + "% (promo)" : "—"],
+    ["Taker fee / rebate", (s.taker_theta_default != null ? "θ " + s.taker_theta_default : "θ —")
+      + " · rebate " + (s.taker_fee_rebate_pct != null ? (s.taker_fee_rebate_pct*100).toFixed(0) + "%" : "—")
+      + " (" + (s.fee_rebate_mode || "—") + ")"
+      + " · keep " + (s.fee_rebate_keep != null ? (s.fee_rebate_keep*100).toFixed(0) + "%" : "—")],
     ["Learned sigma ×", s.sigma_multiplier ? "×" + Number(s.sigma_multiplier).toFixed(2) : "×1.00 (learning)"],
   ];
   $("settingsTable").querySelector("tbody").innerHTML =

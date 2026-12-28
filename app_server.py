@@ -342,6 +342,9 @@ def _compute_snapshot():
                 "cheap_yes_max_ask": bot.CHEAP_YES_MAX_ASK,
                 "max_contracts": bot.MAX_CONTRACTS,
                 "fee_rebate_keep": bot.REBATE_KEEP,
+                "taker_fee_rebate_pct": bot.TAKER_FEE_REBATE_PCT,
+                "fee_rebate_mode": bot.FEE_REBATE_MODE,
+                "taker_theta_default": bot.TAKER_THETA_DEFAULT,
                 "min_sigma_proj_usd": bot.MIN_SIGMA_PROJ,
                 "verdict_lock_remaining_s": bot.VERDICT_LOCK_REMAINING_S,
                 "sigma_multiplier": learned_now.get("sigma_multiplier", 1.0),
@@ -383,14 +386,18 @@ def status_snapshot(force=False):
     # Single-flight refresh: don't pile up concurrent gateway fetches.
     got = _refreshing.acquire(blocking=False)
     if not got:
-        # Another refresh is in flight; serve stale cache if available.
-        if cached is not None:
+        # Another refresh is in flight; serve stale same-window cache if available.
+        if cached is not None and cached_win == win:
             return cached
-        # No cache yet: wait for the in-flight refresh to finish.
-        _refreshing.acquire()
-        _refreshing.release()
-        _, cached, _ = _cache_get()
-        return cached if cached is not None else _compute_snapshot()
+        # No usable cache (missing or wrong window): wait briefly, then compute.
+        if _refreshing.acquire(timeout=2):
+            _refreshing.release()
+        _, cached2, win2 = _cache_get()
+        if cached2 is not None and win2 == bot.window_start():
+            return cached2
+        data = _compute_snapshot()  # avoid deadlock; duplicate work is harmless
+        _cache_put(data, bot.window_start())
+        return data
 
     try:
         # Re-check cache (another thread may have refreshed while we waited).

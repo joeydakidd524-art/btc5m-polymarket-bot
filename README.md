@@ -15,7 +15,7 @@ Dry-run by default. This code has never placed a live order.
 | Index | CF Benchmarks BRTI (same prices via `/v1/asset-prices/history?assets=crypto:btc&bucket=ASSET_PRICE_BUCKET_1S`) |
 | Tick / min qty | $0.01 / 0.01 contracts |
 | Trading | 24/7; Thu 6–8am ET maintenance cancels orders, API 503 |
-| Taker fee | `θ × C × p × (1−p)`; API θ=0.0695 with **70% rebate until 2026-12-31** (net θ≈0.02085). Bot sizes with the market's gross `feeCoefficient`, credits rebate only in P&L |
+| Taker fee | `θ × C × p × (1−p)` (Polymarket US crypto taker). Theta is tiered `0.11` down to `0.0695`; the bot prefers the market's `feeCoefficient` and falls back to `POLYMARKET_TAKER_THETA_DEFAULT` (default `0.0695`). Rebate is configurable: default API promo `70%` through 2026-12-31 (`POLYMARKET_TAKER_REBATE_PCT=0.70`, net keep `30%`); manual taker tiers are `3%`–`30%` by qualifying volume. Bot sizes with gross fee, credits rebate only in P&L. |
 | Public data | `gateway.polymarket.us`: `/events/slug/{slug}`, `/markets/{slug}/bbo`, `/asset-prices/history` — no keys |
 | Live orders | `api.polymarket.us`, SDK `polymarket-us` (PyPI), keys `POLYMARKET_KEY_ID` / `POLYMARKET_SECRET_KEY` from polymarket.us/developer. **No sandbox — every order is real money** |
 
@@ -186,4 +186,4 @@ Notes:
 4. Start the bot yourself with `POLYMARKET_LIVE_TRADING=1` in your shell.
    Orders go through the single `send_order()` funnel: limit IOC,
    `MANUAL_ORDER_INDICATOR_AUTOMATIC`, preview before create, no auto-retry.
-   Re-check the fee/rebate promo — it ends 2026-12-31.
+   Re-check the configured fee/rebate model (US API promo 70% ends 2026-12-31; manual taker tiers 3%–30% depend on qualifying volume).
