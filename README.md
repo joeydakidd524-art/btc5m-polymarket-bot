@@ -71,12 +71,12 @@ point of testing cheaply.
 
 ## Data coverage (informational)
 
-The app/API also surface the platform's data categories and their latency:
-OHLCV (technical analysis, sub-second/1-5 s), Liquidity (position sizing,
-slippage, 1-10 s), Transactions (whale detection, MEV, sub-second),
-Token metadata (discovery, filtering, minutes) and Holder data (copy
-trading, minutes). The bot itself only consumes Polymarket US market data
-(events, markets, BBO quotes, 1s asset-price candles).
+The app/API surface each data category mapped onto what the Polymarket US
+gateway actually serves: OHLCV → asset-price 1s candles (`/v1/asset-prices/history`),
+Liquidity → BBO quotes (`/v1/markets/{slug}/bbo`), Token metadata →
+event/market metadata. Transactions (whale detection, MEV) and Holder data
+(copy trading) have no Polymarket US endpoints, so they are reported
+unavailable.
 
 ## Run it (dry / paper — no keys, no SDK needed)
 

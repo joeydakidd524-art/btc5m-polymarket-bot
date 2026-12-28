@@ -226,20 +226,33 @@ def learning_summary():
 
 
 DATA_COVERAGE = [
-    ("OHLCV", "Technical analysis", "Sub-second (1-5 s data)"),
-    ("Liquidity", "Position sizing, slippage", "1-10 s"),
-    ("Transactions", "Whale detection, MEV", "Sub-second"),
-    ("Token metadata", "Discovery, filtering", "Minutes (slow-moving)"),
-    ("Holder data", "Copy trading", "Minutes (slow-moving)"),
+    {"category": "OHLCV", "use": "Technical analysis",
+     "latency": "Sub-second (1-5 s data)",
+     "available": True,
+     "source": "GET /v1/asset-prices/history?assets=crypto:btc&bucket=ASSET_PRICE_BUCKET_1S (1s candles)"},
+    {"category": "Liquidity", "use": "Position sizing, slippage",
+     "latency": "1-10 s",
+     "available": True,
+     "source": "GET /v1/markets/{slug}/bbo (best bid/ask)"},
+    {"category": "Transactions", "use": "Whale detection, MEV",
+     "latency": "Sub-second",
+     "available": False,
+     "source": None},
+    {"category": "Token metadata", "use": "Discovery, filtering",
+     "latency": "Minutes (slow-moving)",
+     "available": True,
+     "source": "GET /v1/events/slug/{slug}, /v1/markets/{slug}"},
+    {"category": "Holder data", "use": "Copy trading",
+     "latency": "Minutes (slow-moving)",
+     "available": False,
+     "source": None},
 ]
 
 
 def data_coverage():
-    """Data categories the platform can serve, with what they power and
-    their latency (informational; this bot only consumes Polymarket US
-    market data: events, markets, BBO quotes, 1s asset-price candles)."""
-    return {"rows": [{"category": c, "use": u, "latency": l}
-                      for c, u, l in DATA_COVERAGE]}
+    """Data categories mapped onto what the Polymarket US gateway actually
+    serves (events, markets, BBO quotes, 1s asset-price candles)."""
+    return {"rows": DATA_COVERAGE}
 
 
 def live_snapshot():

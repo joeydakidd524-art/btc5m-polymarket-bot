@@ -141,17 +141,11 @@
 
 <section class="card" aria-label="Data coverage">
   <h2>Data coverage — what market data can and cannot do</h2>
-  <table class="dcTable">
-    <thead><tr><th>Category</th><th>Use</th><th>Latency</th></tr></thead>
-    <tbody>
-      <tr><td>OHLCV</td><td>Technical analysis</td><td>Sub-second (1-5 s data)</td></tr>
-      <tr><td>Liquidity</td><td>Position sizing, slippage</td><td>1-10 s</td></tr>
-      <tr><td>Transactions</td><td>Whale detection, MEV</td><td>Sub-second</td></tr>
-      <tr><td>Token metadata</td><td>Discovery, filtering</td><td>Minutes (slow-moving)</td></tr>
-      <tr><td>Holder data</td><td>Copy trading</td><td>Minutes (slow-moving)</td></tr>
-    </tbody>
+  <table id="dcTable">
+    <thead><tr><th>Category</th><th>Use</th><th>Latency</th><th>Available from Polymarket US</th></tr></thead>
+    <tbody></tbody>
   </table>
-  <p class="note">This bot consumes only Polymarket US market data (events, markets, BBO quotes, 1s asset-price candles). OHLCV/Transactions are sub-second, liquidity 1-10 s, token metadata/holders minutes — future integration targets.</p>
+  <p class="note">Mapped onto the Polymarket US endpoints this bot uses: OHLCV → asset-price 1s candles, Liquidity → BBO quotes, Token metadata → event/market metadata. Transactions and Holder data have no Polymarket US endpoints.</p>
 </section>
 
 <section class="card" aria-label="Paper bot control">
@@ -478,6 +472,7 @@ function render(d){
   }).join("");
 
   renderLearning(d);
+  renderDataCoverage(d);
 
   const s = d.settings || {};
   const rows = [
@@ -495,6 +490,13 @@ function render(d){
   ];
   $("settingsTable").querySelector("tbody").innerHTML =
     rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join("");
+}
+
+function renderDataCoverage(d){
+  const el = $("dcTable"); if (!el) return;
+  const rows = (d.data_coverage || {}).rows || [];
+  el.querySelector("tbody").innerHTML = rows.map(r =>
+    `<tr><td>${r.category}</td><td>${r.use}</td><td>${r.latency}</td><td>${r.available ? "yes" : "no (no endpoint)"}</td></tr>`).join("");
 }
 
 function renderLearning(d){

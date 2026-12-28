@@ -105,12 +105,16 @@ class TestDataCoverage(unittest.TestCase):
     def test_rows(self):
         d = app.data_coverage()
         self.assertEqual(len(d["rows"]), 5)
-        self.assertEqual(d["rows"][0],
-                         {"category": "OHLCV", "use": "Technical analysis",
-                          "latency": "Sub-second (1-5 s data)"})
-        self.assertEqual(d["rows"][-1],
-                         {"category": "Holder data", "use": "Copy trading",
-                          "latency": "Minutes (slow-moving)"})
+        by = {r["category"]: r for r in d["rows"]}
+        self.assertEqual(by["OHLCV"]["available"], True)
+        self.assertEqual(by["Liquidity"]["available"], True)
+        self.assertEqual(by["Transactions"]["available"], False)
+        self.assertEqual(by["Token metadata"]["available"], True)
+        self.assertEqual(by["Holder data"]["available"], False)
+        self.assertIsNotNone(by["OHLCV"]["source"])
+        self.assertIsNotNone(by["Liquidity"]["source"])
+        self.assertIsNone(by["Transactions"]["source"])
+        self.assertIsNone(by["Holder data"]["source"])
 
 
 class TestProfileSummary(unittest.TestCase):
