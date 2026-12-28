@@ -262,16 +262,42 @@ _WHALE_LOCK = threading.Lock()
 
 
 def whale_watch(force=False):
-    """Recent spot trades (Binance public mirror) + whale flags (qty > 3x median).
-    Cached briefly (60s) to avoid hammering the public mirror on every status poll."""
+    """BTC whale/flow watch (public Binance spot trades + depth). Cached."""
     now = time.time()
     with _WHALE_LOCK:
         if not force and _WHALE_CACHE["ts"] and now - _WHALE_CACHE["ts"] < _WHALE_CACHE_TTL:
             return _WHALE_CACHE["data"]
-    trades = bot.fetch_binance_trades()
-    med, whales = bot.detect_whales(trades)
-    data = {"n": len(trades), "median_qty": round(med, 6) if trades else None,
-            "whales": whales}
+    trades = bot.fetch_binance_trades(limit=200)
+    flow = bot.whale_flow_summary(trades)
+    depth = bot.fetch_binance_depth(limit=20)
+    # simple alert the bot/UI can use
+    alert = None
+    buy_pct = flow.get("buy_pct", 50.0)
+    whales = flow.get("whales") or []
+    big = [w for w in whales if (w.get("quote_usd") or 0) >= 50000]
+    if big and buy_pct >= 60:
+        alert = {"level": "high", "text": f"Large buy-side whale activity ({len(big)} big trades, {buy_pct:.0f}% buy flow)."}
+    elif big and buy_pct <= 40:
+        alert = {"level": "high", "text": f"Large sell-side whale activity ({len(big)} big trades, {buy_pct:.0f}% buy flow)."}
+    elif buy_pct >= 65:
+        alert = {"level": "medium", "text": f"Strong buy pressure ({buy_pct:.0f}% buy flow)."}
+    elif buy_pct <= 35:
+        alert = {"level": "medium", "text": f"Strong sell pressure ({buy_pct:.0f}% buy flow)."}
+    data = {
+        "n": flow.get("n", 0),
+        "median_qty": flow.get("median_qty"),
+        "buy_usd": flow.get("buy_usd", 0.0),
+        "sell_usd": flow.get("sell_usd", 0.0),
+        "net_usd": flow.get("net_usd", 0.0),
+        "buy_pct": buy_pct,
+        "pressure": flow.get("pressure", "neutral"),
+        "whales": whales,
+        "largest": flow.get("largest", []),
+        "depth": depth,
+        "alert": alert,
+        "source": "Binance public spot (trades + depth)",
+        "updated_at": int(now),
+    }
     with _WHALE_LOCK:
         _WHALE_CACHE["data"] = data
         _WHALE_CACHE["ts"] = now

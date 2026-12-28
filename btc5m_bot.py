@@ -149,21 +149,86 @@ def median_of(values):
     return (s[n // 2 - 1] + s[n // 2]) / 2.0
 
 
-def detect_whales(trades, mult=3.0, max_n=5):
-    """Whale detection: flag recent trades whose qty exceeds mult × the
-    median qty of the sample. Returns (median_qty, whale_rows)."""
-    qtys = [float(t.get("qty") or 0) for t in trades if t.get("qty") is not None]
-    med = median_of(qtys)
-    whales = []
-    for t in trades[:max_n]:
+def detect_whales(trades, mult=3.0, max_n=20):
+    """Flag trades whose qty exceeds mult × median qty. Returns (median_qty, whale_rows)."""
+    summary = whale_flow_summary(trades, whale_mult=mult)
+    return summary.get("median_qty") or 0.0, summary.get("whales", [])[:max_n]
+
+
+def whale_flow_summary(trades, whale_mult=3.0):
+    """Summarize recent BTC spot trades for whale/flow pressure (public data)."""
+    if not trades:
+        return {"n": 0, "median_qty": None, "whales": [], "largest": [],
+                "buy_qty": 0.0, "sell_qty": 0.0, "buy_usd": 0.0, "sell_usd": 0.0,
+                "net_usd": 0.0, "buy_pct": 50.0, "pressure": "neutral"}
+    qtys = []
+    buy_qty = sell_qty = buy_usd = sell_usd = 0.0
+    rows = []
+    for t in trades:
         try:
-            q = float(t["qty"])
+            q = float(t["qty"]); p = float(t["price"])
         except (KeyError, TypeError, ValueError):
             continue
-        if med > 0 and q > med * mult:
-            whales.append({"id": t.get("id"), "price": float(t["price"]),
-                            "qty": q, "time": t.get("time")})
-    return med, whales
+        usd = p * q
+        is_sell = bool(t.get("isBuyerMaker"))  # buyer is maker => taker sold
+        row = {"id": t.get("id"), "price": p, "qty": q,
+               "quote_usd": round(usd, 2), "time": t.get("time"),
+               "side": "sell" if is_sell else "buy"}
+        rows.append(row)
+        qtys.append(q)
+        if is_sell:
+            sell_qty += q; sell_usd += usd
+        else:
+            buy_qty += q; buy_usd += usd
+    med = median_of(qtys)
+    whales = [r for r in rows if med > 0 and r["qty"] > med * whale_mult]
+    whales.sort(key=lambda x: x["qty"], reverse=True)
+    largest = sorted(rows, key=lambda x: x["quote_usd"], reverse=True)[:8]
+    net_usd = buy_usd - sell_usd
+    total_usd = buy_usd + sell_usd
+    ratio = (buy_usd / total_usd) if total_usd else 0.5
+    if ratio >= 0.60:
+        pressure = "buy pressure"
+    elif ratio <= 0.40:
+        pressure = "sell pressure"
+    else:
+        pressure = "balanced"
+    return {
+        "n": len(rows),
+        "median_qty": round(med, 6) if rows else None,
+        "buy_qty": round(buy_qty, 6), "sell_qty": round(sell_qty, 6),
+        "buy_usd": round(buy_usd, 2), "sell_usd": round(sell_usd, 2),
+        "net_usd": round(net_usd, 2), "buy_pct": round(ratio * 100, 1),
+        "pressure": pressure,
+        "whales": whales[:20],
+        "largest": largest,
+    }
+
+
+def fetch_binance_depth(symbol="BTCUSDT", limit=20, timeout=10):
+    """Top-of-book depth snapshot (public). Used for bid/ask imbalance context."""
+    url = f"{BINANCE_DATA_BASE}/api/v3/depth?symbol={symbol}&limit={limit}"
+    try:
+        data = http_get_json(url, timeout=timeout)
+    except Exception:
+        return None
+    bids = data.get("bids") or []
+    asks = data.get("asks") or []
+    try:
+        bid_qty = sum(float(x[1]) for x in bids)
+        ask_qty = sum(float(x[1]) for x in asks)
+        bid_usd = sum(float(x[0]) * float(x[1]) for x in bids)
+        ask_usd = sum(float(x[0]) * float(x[1]) for x in asks)
+    except (TypeError, ValueError, IndexError):
+        return None
+    total = bid_qty + ask_qty
+    return {
+        "bid_qty": round(bid_qty, 4), "ask_qty": round(ask_qty, 4),
+        "bid_usd": round(bid_usd, 2), "ask_usd": round(ask_usd, 2),
+        "bid_pct": round((bid_qty / total * 100), 1) if total else 50.0,
+        "imbalance": "bids stronger" if bid_qty > ask_qty * 1.2 else ("asks stronger" if ask_qty > bid_qty * 1.2 else "balanced"),
+        "levels": len(bids),
+    }
 
 
 def fetch_market(start, timeout=20):
@@ -1396,6 +1461,8 @@ def run_loop(max_windows=None):
     snaps_by_window = {}
     windows_done = 0
     cur_start = None
+    last_whale = 0
+    whale_flow = None
     print("BTC 5m paper bot running DRY (no live orders will be sent). "
           "Ctrl-C to stop.")
     while True:
@@ -1420,6 +1487,26 @@ def run_loop(max_windows=None):
                 candles = timed_call("fetch_candles", fetch_brti_candles, start - 180, now)
                 signals, debug = evaluate_window(start, market, bid, ask, candles, now,
                                                  learned=learned)
+                # Whale/flow watch (public BTC spot trades) - informational alert for the bot.
+                if now - last_whale >= 60:
+                    try:
+                        wtr = fetch_binance_trades(limit=200)
+                        whale_flow = whale_flow_summary(wtr)
+                        last_whale = now
+                        bp = whale_flow.get("buy_pct", 50)
+                        big = [w for w in (whale_flow.get("whales") or []) if (w.get("quote_usd") or 0) >= 50000]
+                        if big and (bp >= 60 or bp <= 40):
+                            side = "BUY" if bp >= 60 else "SELL"
+                            print(f"WHALE ALERT {side}: {len(big)} large trades, buy flow {bp:.0f}%, net ${whale_flow.get('net_usd',0):+.0f}", flush=True)
+                        elif bp >= 65 or bp <= 35:
+                            side = "BUY" if bp >= 65 else "SELL"
+                            print(f"WHALE FLOW {side}: buy flow {bp:.0f}%, net ${whale_flow.get('net_usd',0):+.0f}", flush=True)
+                    except Exception:
+                        pass
+                if whale_flow:
+                    debug["whale_pressure"] = whale_flow.get("pressure")
+                    debug["whale_buy_pct"] = whale_flow.get("buy_pct")
+                    debug["whale_net_usd"] = whale_flow.get("net_usd")
                 if debug.get("fair_up") is not None:
                     snaps_by_window.setdefault(start, []).append(
                         {"window_start": start, "ts": now,

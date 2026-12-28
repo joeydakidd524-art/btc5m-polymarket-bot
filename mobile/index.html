@@ -149,8 +149,17 @@
 </section>
 
 <section class="card" aria-label="Whale watch">
-  <h2>Whale watch — recent BTC spot trades</h2>
-  <div id="whaleList"><p class="note">Loading recent trades…</p></div>
+  <h2>Whale watch — Bitcoin big-money movement</h2>
+  <p class="note" id="whaleNote">Watching recent BTC spot trades and order book pressure.</p>
+  <div class="grid" id="whaleStats">
+    <div class="stat"><div class="k">Buy flow</div><div class="v" id="whaleBuy">—</div></div>
+    <div class="stat"><div class="k">Sell flow</div><div class="v" id="whaleSell">—</div></div>
+    <div class="stat"><div class="k">Net flow</div><div class="v" id="whaleNet">—</div></div>
+    <div class="stat"><div class="k">Order book</div><div class="v" id="whaleBook">—</div></div>
+  </div>
+  <div id="whaleAlert" class="signal wait" style="margin-top:12px">No whale alert right now.</div>
+  <div id="whaleList" style="margin-top:10px"><p class="note">Loading recent trades…</p></div>
+  <div id="whaleLargest" style="margin-top:10px"></div>
 </section>
 
 <section class="card" aria-label="Paper bot control">
@@ -522,16 +531,61 @@ function renderDataCoverage(d){
 function renderWhaleWatch(d){
   const el = $("whaleList"); if (!el) return;
   const w = (d && d.whales) || {};
+  const set = (id, txt, cls) => { const e=$(id); if(!e) return; e.textContent = txt; if(cls) e.className = "v " + cls; };
   if (!w || w.n == null){
-    el.innerHTML = `<p class="note">Whale watch unavailable (gateway unreachable).</p>`;
+    el.innerHTML = `<p class="note">Whale watch unavailable right now (data source unreachable).</p>`;
     return;
   }
-  if (!w.whales || !w.whales.length){
-    el.innerHTML = `<p class="note">No whale-sized trades in the last ${w.n} BTC spot trades (median qty ${w.median_qty}).</p>`;
-    return;
+  const buyPct = Number(w.buy_pct || 50);
+  const net = Number(w.net_usd || 0);
+  set("whaleBuy", fmt$(w.buy_usd||0) + ` (${buyPct.toFixed(0)}%)`, "up");
+  set("whaleSell", fmt$(w.sell_usd||0) + ` (${(100-buyPct).toFixed(0)}%)`, "down");
+  set("whaleNet", (net>=0?"+":"−") + fmt$(Math.abs(net)).slice(1), net>=0?"up":"down");
+  const depth = w.depth || null;
+  if (depth) set("whaleBook", `${depth.bid_pct}% bids / ${(100-depth.bid_pct).toFixed(1)}% asks`, depth.imbalance==="bids stronger"?"up":depth.imbalance==="asks stronger"?"down":"");
+  else set("whaleBook", "—", "");
+
+  const note = $("whaleNote");
+  if (note) note.textContent = `Watching ${w.n} recent BTC spot trades (median size ${w.median_qty ?? "—"} BTC). Net flow: ${w.pressure || "balanced"}. Source: ${w.source || "Binance public"}.`;
+
+  const alertEl = $("whaleAlert");
+  if (alertEl){
+    if (w.alert){
+      alertEl.className = "signal buy";
+      alertEl.innerHTML = `<b>Whale alert:</b> ${w.alert.text}`;
+    } else {
+      alertEl.className = "signal wait";
+      alertEl.textContent = "No big whale alert right now. Flow looks normal.";
+    }
   }
-  el.innerHTML = `<p class="note">Median qty ${w.median_qty} · ${w.whales.length} whale-sized trade(s) (qty &gt; 3× median):</p>` +
-    w.whales.map(x => `<div class="trade"><span class="tag loss">WHALE</span><span><b>id ${x.id}</b> @ ${fmt2(x.price)} · qty ${x.qty}</span><span class="r"><span class="s mut">t=${x.time}</span></span></div>`).join("");
+
+  const whales = w.whales || [];
+  if (!whales.length){
+    el.innerHTML = `<p class="note">No whale-sized trades in the last ${w.n} BTC spot trades (bigger than 3× normal size).</p>`;
+  } else {
+    el.innerHTML = `<p class="note" style="margin-bottom:8px">Whale-sized trades (bigger than 3× normal size): ${whales.length}</p>` +
+      whales.slice(0,12).map(x => {
+        const side = x.side === "buy" ? "BUY" : "SELL";
+        const cls = x.side === "buy" ? "win" : "loss";
+        const usd = x.quote_usd != null ? fmt$(x.quote_usd) : "—";
+        const when = x.time ? new Date(x.time).toLocaleTimeString("en-US",{timeZone:ET_ZONE,hour:"numeric",minute:"2-digit",second:"2-digit",hour12:true}) : "—";
+        return `<div class="trade"><span class="tag ${cls}">${side}</span><span><b>${usd}</b> · ${x.qty} BTC @ ${fmt2(x.price)}<div class="s mut" style="font-size:11px">${when} ET</div></span><span class="r"><span class="s mut">${side==="BUY"?"buying":"selling"}</span></span></div>`;
+      }).join("");
+  }
+
+  const largest = w.largest || [];
+  const lEl = $("whaleLargest");
+  if (lEl){
+    if (!largest.length){ lEl.innerHTML = ""; }
+    else {
+      lEl.innerHTML = `<p class="note" style="margin:8px 0 6px">Largest recent trades</p>` +
+        largest.slice(0,5).map(x => {
+          const side = x.side === "buy" ? "Buy" : "Sell";
+          const cls = x.side === "buy" ? "up" : "down";
+          return `<div class="trade"><span class="tag ${x.side==="buy"?"win":"loss"}">${side}</span><span>${fmt$(x.quote_usd||0)} · ${x.qty} BTC</span><span class="r ${cls}">${fmt2(x.price)}</span></div>`;
+        }).join("");
+    }
+  }
 }
 
 function renderLearning(d){
