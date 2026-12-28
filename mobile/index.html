@@ -140,7 +140,7 @@
 
   <div class="verdict wait" id="verdictBox" aria-live="polite">
     <div class="vaction" id="verdictAction">LEARNING FULL 5m WINDOW</div>
-    <div class="vdetail" id="verdictDetail">Strategy A only. The bot watches the full 5-minute chart and only takes a paper trade when confidence is backed by historical self-learning data. Goal: keep building proof until win rate is consistently strong (90%+ historical proof).</div>
+    <div class="vdetail" id="verdictDetail">Strategy A only. Learning mode: the bot trades every 5-minute window to learn from wins/losses and build confidence. Goal: 90%+ historical proof.</div>
     <div class="vgrid hide" id="verdictGrid"></div>
   </div>
 
@@ -203,7 +203,7 @@
 <details class="card" aria-label="Signal history" data-section-id="history">
   <summary>Signal history — every window <span class="sub">tap to expand</span></summary>
   <div class="inner">
-  <div id="verdictList"><p class="note">No verdicts yet — the bot watches the full 5-minute window and records a confidence-backed verdict (or a no-trade at close) while running.</p></div>
+  <div id="verdictList"><p class="note">No verdicts yet — the bot will record a learning trade every 5-minute window while running.</p></div>
   </div>
 </details>
 
@@ -384,7 +384,7 @@ function renderVerdict(live){
   if (!v){
     box.className = "verdict wait"; act.className = "vaction skip";
     act.textContent = "Watching the 5-minute window";
-    det.textContent = "No rush. The bot watches the full 5-minute chart and only suggests a paper trade when the signal is strong enough.";
+    det.textContent = "Learning mode: the bot takes a paper trade every window to learn from wins and losses.";
     grid.classList.add("hide"); return;
   }
   maybeNotify(v);
@@ -524,7 +524,7 @@ function render(d){
         <span class="r">${right}</span></div>`;
     }).join("");
   } else {
-    vlist.innerHTML = `<p class="note">No verdicts yet — the bot watches the full 5-minute window and records a confidence-backed verdict (or a no-trade at close) while running. Trade signals so far: ${vd.trade_signals||0} (win rate on resolved: ${vd.trade_win_rate!=null ? (vd.trade_win_rate*100).toFixed(0)+"%" : "—"}).</p>`;
+    vlist.innerHTML = `<p class="note">No verdicts yet — the bot will record a learning trade every 5-minute window while running. Trade signals so far: ${vd.trade_signals||0} (win rate on resolved: ${vd.trade_win_rate!=null ? (vd.trade_win_rate*100).toFixed(0)+"%" : "—"}).</p>`;
   }
 
   const per = paper.per_strategy || {};

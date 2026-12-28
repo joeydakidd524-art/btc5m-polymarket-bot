@@ -976,6 +976,30 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                       "confidence_reason": conf_reason,
                       "horizon": horizon_bucket(remaining),
                       "regime": regime})
+
+        def _add_a(side, fair, paid, forced=False):
+            edge = fair - paid
+            sized = size_for_target(paid, theta, target_usd=target_usd)
+            if not sized:
+                # force smallest possible sizing fallback
+                contracts = 1.0
+                stake = round(contracts * paid, 2)
+                if stake > MAX_STAKE_PER_WINDOW or stake <= 0:
+                    return False
+                sized = (contracts, stake)
+            contracts, stake = sized
+            signals.append({
+                "strategy": "A_projection", "side": side,
+                "paid_price": paid, "fair_prob": fair, "edge": edge,
+                "contracts": contracts, "gross_stake": stake,
+                "theta_gross": theta, "target_profit_usd": target_usd,
+                "confidence": conf, "confidence_required": req,
+                "horizon": horizon_bucket(remaining),
+                "market_risk": ctx.get("risk_level"),
+                "forced_learning_trade": forced})
+            return True
+
+        picked = False
         for side, fair, paid in sides:
             edge = fair - paid
             agree = True if proj.get("recon_used") else \
@@ -988,19 +1012,22 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                     f"confidence {conf:.2f} < required {req:.2f} "
                     f"for {horizon_bucket(remaining)} ({conf_reason})")
                 continue
-            sized = size_for_target(paid, theta, target_usd=target_usd)
-            if sized:
-                contracts, stake = sized
-                signals.append({
-                    "strategy": "A_projection", "side": side,
-                    "paid_price": paid, "fair_prob": fair, "edge": edge,
-                    "contracts": contracts, "gross_stake": stake,
-                    "theta_gross": theta, "target_profit_usd": target_usd,
-                    "confidence": conf, "confidence_required": req,
-                    "horizon": horizon_bucket(remaining),
-                    "market_risk": ctx.get("risk_level")})
-            else:
-                debug[f"skip_{side}"] = f"size_for_target(${target_usd:.2f}) exceeds stake cap"
+            if _add_a(side, fair, paid, forced=False):
+                picked = True
+
+        # Forced learning mode: always take a trade every window so the bot learns.
+        if not picked and sides:
+            # choose side by model fair probability, then by better edge
+            best = max(sides, key=lambda x: (x[1] - x[2], x[1]))
+            side, fair, paid = best
+            # If paid is too extreme/missing sizing, fall back to other side.
+            if paid > 0.95 and len(sides) > 1:
+                best2 = min(sides, key=lambda x: x[2])
+                side, fair, paid = best2
+            if paid <= 0.99:
+                _add_a(side, fair, paid, forced=True)
+                debug["forced_learning_trade"] = True
+                debug["forced_reason"] = "no confident edge signal; taking model-preferred side for learning"
     else:
         conf, conf_reason = trade_confidence(debug, learned, remaining)
         debug.update({"confidence": conf,
@@ -1043,21 +1070,13 @@ def window_verdict(signals, debug, a_trade, market_slug, now):
         src = next((s for s in signals if s["strategy"] == "A_projection"), None)
         source = "A_signal_at_lock"
     if src is not None:
-        # Invalidation: an earlier entry whose side the CURRENT projection
-        # now rates below 50% must not be signalled (would be trading against
-        # the model's own live read).
+        # Follow current model direction (learning mode: no NO_TRADE).
         fair_up_now = debug.get("fair_up")
-        side_fair_now = None
+        side = src["side"]
+        fair_prob = src.get("fair_prob")
         if fair_up_now is not None:
-            side_fair_now = fair_up_now if src["side"] == "YES" else 1.0 - fair_up_now
-        if side_fair_now is not None and side_fair_now < 0.50:
-            return {**base, "action": "NO_TRADE", "side": None, "paid_price": None,
-                    "fair_prob": None, "edge": None, "contracts": None,
-                    "gross_stake": None, "max_paid_price": None,
-                    "source": "invalidated_at_lock",
-                    "reason": (f"Earlier {src['side']} entry invalidated: "
-                               f"current fair for that side is "
-                               f"{side_fair_now*100:.0f}%. Do not trade.")}
+            side = "YES" if fair_up_now >= 0.5 else "NO"
+            fair_prob = fair_up_now if side == "YES" else (1.0 - fair_up_now)
         cur_paid = None
         if src["side"] == "YES":
             cur_paid = debug.get("ask_yes")
@@ -1066,38 +1085,46 @@ def window_verdict(signals, debug, a_trade, market_slug, now):
         max_paid = round(src["paid_price"] + 0.02, 2)
         conf = src.get("confidence", debug.get("confidence"))
         req = src.get("confidence_required", debug.get("confidence_required"))
-        return {**base, "action": "BUY_UP" if src["side"] == "YES" else "BUY_DOWN",
-                "side": src["side"], "paid_price": src["paid_price"],
-                "fair_prob": src["fair_prob"], "edge": src["edge"],
-                "contracts": src["contracts"], "gross_stake": src["gross_stake"],
+        paid = src.get("paid_price")
+        if side == "YES":
+            cur_paid = debug.get("ask_yes")
+        else:
+            cur_paid = (1.0 - debug["bid_yes"]) if debug.get("bid_yes") is not None else None
+        # keep original paid for the logged trade, but show current price
+        max_paid = round((paid or 0) + 0.02, 2) if paid is not None else None
+        return {**base, "action": "BUY_UP" if side == "YES" else "BUY_DOWN",
+                "side": side, "paid_price": paid,
+                "fair_prob": fair_prob, "edge": src.get("edge"),
+                "contracts": src.get("contracts"), "gross_stake": src.get("gross_stake"),
                 "max_paid_price": max_paid,
-                "entry_still_valid": (cur_paid is None or cur_paid <= max_paid),
+                "entry_still_valid": (cur_paid is None or max_paid is None or cur_paid <= max_paid),
                 "paid_at_lock": cur_paid,
                 "confidence": conf, "confidence_required": req,
                 "horizon": src.get("horizon", base["horizon"]),
                 "source": source,
-                "reason": (f"Confidence-backed edge >= {base['edge_floor']*100:.0f}c after fees "
-                           f"(conf {conf:.2f}/{req:.2f})" if conf is not None and req is not None
-                           else f"Projection edge >= {base['edge_floor']*100:.0f}c after fees; sized for $1 profit, $5 cap.")}
+                "reason": (f"Learning trade: following model direction (conf {conf:.2f}/{req:.2f})." if conf is not None and req is not None
+                           else "Learning trade: following model direction.")}
     diff = debug.get("diff_vs_series_pre")
-    edge_floor = debug.get("edge_floor", MIN_EDGE)
-    if debug.get("priceToBeat") is None or debug.get("fair_up") is None:
-        reason = "No published priceToBeat / BRTI yet."
-    elif diff is not None and abs(diff) < (debug.get("min_abs_diff") or 0):
-        reason = (f"Too close to the price to beat: projected diff "
-                  f"${diff:+.2f} is under the ${debug.get('min_abs_diff'):.2f} minimum.")
-    else:
-        conf = debug.get("confidence")
-        req = debug.get("confidence_required")
-        if conf is not None and req is not None and conf < req:
-            reason = (f"No confident trade: confidence {conf:.2f} < required {req:.2f} "
-                      f"for {base['horizon']} (needs more historical evidence or a clearer edge).")
-        else:
-            reason = f"No side cleared the {edge_floor*100:.0f}c edge-after-fees bar."
+    fair_up = debug.get("fair_up")
+    conf = debug.get("confidence")
+    req = debug.get("confidence_required")
+    # Forced learning mode: always pick a side when we have any model read.
+    if fair_up is not None:
+        side = "YES" if fair_up >= 0.5 else "NO"
+        paid = debug.get("ask_yes") if side == "YES" else ((1.0 - debug["bid_yes"]) if debug.get("bid_yes") is not None else None)
+        fair_prob = fair_up if side == "YES" else (1.0 - fair_up)
+        reason = f"Learning trade (forced): model picked {side} (conf {conf:.2f}/{req:.2f})." if conf is not None and req is not None else f"Learning trade (forced): model picked {side}."
+        return {**base, "action": "BUY_UP" if side == "YES" else "BUY_DOWN",
+                "side": side, "paid_price": paid,
+                "fair_prob": fair_prob, "edge": None, "contracts": None,
+                "gross_stake": None, "max_paid_price": None,
+                "source": "forced_learning", "reason": reason}
+    # No model data at all.
+    reason = "Waiting for market data (no BRTI/priceToBeat yet)."
     return {**base, "action": "NO_TRADE", "side": None, "paid_price": None,
             "fair_prob": None, "edge": None, "contracts": None,
             "gross_stake": None, "max_paid_price": None,
-            "source": "no_signal", "reason": reason}
+            "source": "no_data", "reason": reason}
 
 
 def settle_paper_trades(trades, resolutions):
@@ -1677,14 +1704,34 @@ def run_loop(max_windows=None):
                     print(f"PAPER {sig['strategy']} {sig['side']} "
                           f"paid={sig['paid_price']:.2f} fair={sig['fair_prob']:.2f} "
                           f"contracts={sig['contracts']:.2f} stake=${sig['gross_stake']:.2f}", flush=True)
-                # No-time-limit verdict: record when a confident A trade exists,
-                # or record a final NO_TRADE near window end. This lets the bot
-                # learn the full 5-minute chart instead of forcing one 35s lock.
+                # Always record one trade/verdict per window (learning mode).
                 rem = debug.get("remaining_s", 999)
                 if market["slug"] not in verdicts_done and debug.get("priceToBeat") is not None:
                     a_trade = a_trades.get(market["slug"])
                     a_signal = next((s for s in signals if s["strategy"] == "A_projection"), None)
-                    should_write = a_trade is not None or a_signal is not None or (0 < rem <= 15)
+                    # If no trade logged yet but we have model data near end, force-log one.
+                    if a_trade is None and a_signal is None and (0 < rem <= 20) and debug.get("fair_up") is not None:
+                        side = "YES" if debug.get("fair_up") >= 0.5 else "NO"
+                        paid = debug.get("ask_yes") if side == "YES" else ((1.0 - debug["bid_yes"]) if debug.get("bid_yes") is not None else None)
+                        fair = debug.get("fair_up") if side == "YES" else (1.0 - (debug.get("fair_up") or 0.5))
+                        if paid is not None:
+                            forced = {
+                                "strategy":"A_projection","side":side,"paid_price":paid,
+                                "fair_prob":fair,"edge":(fair-paid),
+                                "contracts":1.0,"gross_stake":round(paid,2),
+                                "theta_gross": float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT),
+                                "target_profit_usd": TARGET_PROFIT,
+                                "confidence": debug.get("confidence"), "confidence_required": debug.get("confidence_required"),
+                                "horizon": debug.get("horizon"), "market_slug": market["slug"],
+                                "window_start": start,
+                                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                                "forced_learning_trade": True,
+                            }
+                            _append_jsonl(LOG_DIR / "paper_trades.jsonl", forced)
+                            a_trade = forced
+                            a_trades[market["slug"]] = forced
+                            print(f"PAPER FORCED A_projection {side} paid={paid:.2f} fair={fair:.2f}", flush=True)
+                    should_write = a_trade is not None or a_signal is not None or (0 < rem <= 20)
                     if should_write:
                         verdict = window_verdict(signals, debug, a_trade, market["slug"], now)
                         _append_jsonl(LOG_DIR / "verdicts.jsonl", verdict)
