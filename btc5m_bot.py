@@ -882,6 +882,45 @@ def first_minute_verdict(feat, start, learned, market_slug, now):
     }
 
 
+
+def evaluate_triggers(debug, side=None, paid=None, fair=None):
+    """Event-driven risk triggers (local rule engine). Returns (blocked, triggers)."""
+    triggers = []
+    blocked = False
+    rem = debug.get("remaining_s")
+    conf = debug.get("confidence")
+    req = debug.get("confidence_required")
+    z = abs(float(debug.get("z") or 0))
+    tap = debug.get("time_above_ptb_frac")
+    risk = debug.get("market_risk")
+    bid, ask = debug.get("bid_yes"), debug.get("ask_yes")
+    if bid is not None and ask is not None:
+        spread = float(ask) - float(bid)
+        if spread > 0.08:
+            triggers.append({"name":"wide_spread","level":"warn","detail":f"YES spread {spread:.2f} is wide"})
+    if risk == "high":
+        triggers.append({"name":"high_market_risk","level":"warn","detail":"high cascade/liquidity/taker risk"})
+        if conf is not None and req is not None and conf < (req + 0.08):
+            triggers.append({"name":"high_risk_low_conf","level":"block","detail":"high market risk requires extra confidence"})
+            blocked = True
+    if tap is not None and side == "YES" and tap < 0.35:
+        triggers.append({"name":"tap_contradiction_up","level":"block","detail":f"UP contradicted: only {tap*100:.0f}% time above PTB"})
+        blocked = True
+    if tap is not None and side == "NO" and tap > 0.65:
+        triggers.append({"name":"tap_contradiction_down","level":"block","detail":f"DOWN contradicted: {tap*100:.0f}% time above PTB"})
+        blocked = True
+    if paid is not None and paid >= 0.85:
+        triggers.append({"name":"too_expensive","level":"block","detail":f"paid {paid:.2f} too expensive"})
+        blocked = True
+    if z < 0.75 and rem is not None and rem <= 120:
+        triggers.append({"name":"weak_late_signal","level":"warn","detail":f"weak z={z:.2f} late in window"})
+    fut = debug.get("futures_taker_ratio")
+    if isinstance(fut, (int, float)) and side == "YES" and fut <= 0.85:
+        triggers.append({"name":"futures_against_up","level":"warn","detail":f"futures taker ratio {fut:.2f} leans sell"})
+    if isinstance(fut, (int, float)) and side == "NO" and fut >= 1.15:
+        triggers.append({"name":"futures_against_down","level":"warn","detail":f"futures taker ratio {fut:.2f} leans buy"})
+    return blocked, triggers
+
 def market_risk_context(candles, now=None, whale_flow=None, depth=None):
     """Context that can amplify 5m moves (used as cautious trading rules)."""
     timing = liquidity_timing_context(now)
@@ -1060,6 +1099,12 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 debug[f"skip_{side}"] = (
                     f"confidence {conf:.2f} < required {local_req:.2f} "
                     f"for {horizon_bucket(remaining)} ({conf_reason})")
+                continue
+            blocked, triggers = evaluate_triggers(debug, side=side, paid=paid, fair=fair)
+            if triggers:
+                debug.setdefault("triggers", []).extend(triggers)
+            if blocked:
+                debug[f"skip_{side}"] = "blocked by trigger: " + "; ".join(t["detail"] for t in triggers if t.get("level")=="block")
                 continue
             if _add_a(side, fair, paid, forced=False):
                 picked = True
