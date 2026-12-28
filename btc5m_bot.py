@@ -258,27 +258,49 @@ def fetch_binance_depth(symbol="BTCUSDT", limit=100, timeout=10):
 
 
 def fetch_futures_taker_ratio(symbol="BTCUSDT", period="5m", timeout=10):
-    """Aggressive taker buy/sell ratio from Binance futures (public).
+    """Aggressive taker buy/sell ratio (public).
+    Tries Binance futures first, falls back to OKX taker volume.
     Values > 1 mean aggressive taker buys dominate; < 1 means sells dominate."""
+    # Binance futures (preferred when available)
     url = f"https://fapi.binance.com/futures/data/takerlongshortRatio?symbol={symbol}&period={period}&limit=1"
     try:
         data = http_get_json(url, timeout=timeout)
+        row = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else None)
+        if isinstance(row, dict) and row.get("buySellRatio") is not None:
+            ratio = float(row.get("buySellRatio"))
+            return {
+                "buy_sell_ratio": round(ratio, 4),
+                "buy_vol": float(row.get("buyVol", 0) or 0),
+                "sell_vol": float(row.get("sellVol", 0) or 0),
+                "period": period,
+                "source": "binance_futures",
+                "bias": "aggressive buys" if ratio >= 1.05 else ("aggressive sells" if ratio <= 0.95 else "balanced"),
+            }
     except Exception:
-        return None
-    row = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else None)
-    if not isinstance(row, dict):
-        return None
+        pass
+
+    # OKX fallback (public, works in restricted regions)
     try:
-        ratio = float(row.get("buySellRatio"))
-    except (TypeError, ValueError):
-        return None
-    return {
-        "buy_sell_ratio": round(ratio, 4),
-        "buy_vol": float(row.get("buyVol", 0) or 0),
-        "sell_vol": float(row.get("sellVol", 0) or 0),
-        "period": period,
-        "bias": "aggressive buys" if ratio >= 1.05 else ("aggressive sells" if ratio <= 0.95 else "balanced"),
-    }
+        ccy = "BTC" if "BTC" in symbol.upper() else symbol.upper().replace("USDT", "")
+        d = http_get_json(f"https://www.okx.com/api/v5/rubik/stat/taker-volume?ccy={ccy}&instType=CONTRACTS&period={period}", timeout=timeout)
+        rows = d.get("data") if isinstance(d, dict) else None
+        row = rows[0] if isinstance(rows, list) and rows else None
+        # OKX format: [ts, sellVol, buyVol]
+        if isinstance(row, (list, tuple)) and len(row) >= 3:
+            sell_vol = float(row[1])
+            buy_vol = float(row[2])
+            ratio = (buy_vol / sell_vol) if sell_vol > 0 else 1.0
+            return {
+                "buy_sell_ratio": round(ratio, 4),
+                "buy_vol": round(buy_vol, 4),
+                "sell_vol": round(sell_vol, 4),
+                "period": period,
+                "source": "okx",
+                "bias": "aggressive buys" if ratio >= 1.05 else ("aggressive sells" if ratio <= 0.95 else "balanced"),
+            }
+    except Exception:
+        pass
+    return None
 
 
 def liquidity_timing_context(now_ts=None):
