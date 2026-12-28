@@ -978,16 +978,14 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             debug[f"edge_{side}"] = round(fair - paid, 4)
         conf, conf_reason = trade_confidence(debug, learned, remaining)
         req = required_confidence(remaining, learned, regime=regime)
-        # Market-move amplification rules (conservative): thin liquidity / big 5m range /
-        # aggressive taker imbalance can create sharp wicks or cascades.
+        conf, conf_reason = trade_confidence(debug, learned, remaining)
+        req = required_confidence(remaining, learned, regime=regime)
+        # External market-move context (Binance spot/futures/depth). CONTEXT ONLY:
+        # does not change Polymarket/BRTI settlement signal or trade decisions.
         ctx = market_context or market_risk_context(candles, now=now)
         debug["market_risk"] = ctx.get("risk_level")
         debug["market_risk_points"] = ctx.get("risk_points")
         debug["market_risk_reasons"] = ctx.get("reasons", [])
-        if ctx.get("risk_level") == "high":
-            req = min(0.95, req + 0.08)
-        elif ctx.get("risk_level") == "medium":
-            req = min(0.95, req + 0.04)
         debug.update({"confidence": conf, "confidence_required": req,
                       "confidence_reason": conf_reason,
                       "horizon": horizon_bucket(remaining),
@@ -999,24 +997,10 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             if not (edge >= edge_floor and abs(diff) >= min_abs_diff
                     and agree and paid <= 0.85):
                 continue
-            # Avoid chasing when aggressive takers are strongly against this side.
-            taker_buy = ctx.get("taker_buy_pct")
-            fut_ratio = ctx.get("futures_taker_ratio")
-            against = False
-            if isinstance(taker_buy, (int, float)):
-                if side == "YES" and taker_buy <= 35: against = True
-                if side == "NO" and taker_buy >= 65: against = True
-            if isinstance(fut_ratio, (int, float)):
-                if side == "YES" and fut_ratio <= 0.90: against = True
-                if side == "NO" and fut_ratio >= 1.10: against = True
-            if against and ctx.get("risk_level") in ("high", "medium"):
-                debug[f"skip_{side}"] = "aggressive taker flow against side during amplified-move risk"
-                continue
             if conf < req:
-                why = f"confidence {conf:.2f} < required {req:.2f} for {horizon_bucket(remaining)} ({conf_reason})"
-                if ctx.get("reasons"):
-                    why += f"; risk: {', '.join(ctx['reasons'][:2])}"
-                debug[f"skip_{side}"] = why
+                debug[f"skip_{side}"] = (
+                    f"confidence {conf:.2f} < required {req:.2f} "
+                    f"for {horizon_bucket(remaining)} ({conf_reason})")
                 continue
             sized = size_for_target(paid, theta, target_usd=target_usd)
             if sized:
