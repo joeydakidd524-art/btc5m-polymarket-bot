@@ -101,6 +101,18 @@ class TestVerdictSummary(unittest.TestCase):
         self.assertEqual(c["mae_ptb_usd"], 2.0)
 
 
+class TestDataCoverage(unittest.TestCase):
+    def test_rows(self):
+        d = app.data_coverage()
+        self.assertEqual(len(d["rows"]), 5)
+        self.assertEqual(d["rows"][0],
+                         {"category": "OHLCV", "use": "Technical analysis",
+                          "latency": "Sub-second (1-5 s data)"})
+        self.assertEqual(d["rows"][-1],
+                         {"category": "Holder data", "use": "Copy trading",
+                          "latency": "Minutes (slow-moving)"})
+
+
 class TestProfileSummary(unittest.TestCase):
     def test_regimes_continuation_winner_ask(self):
         rows = [

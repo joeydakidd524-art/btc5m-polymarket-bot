@@ -69,6 +69,15 @@ and only consider live if a strategy's net P&L after fees is positive with
 a real sample. Expect A to be very selective; B/C may lose — that is the
 point of testing cheaply.
 
+## Data coverage (informational)
+
+The app/API also surface the platform's data categories and their latency:
+OHLCV (technical analysis, sub-second/1-5 s), Liquidity (position sizing,
+slippage, 1-10 s), Transactions (whale detection, MEV, sub-second),
+Token metadata (discovery, filtering, minutes) and Holder data (copy
+trading, minutes). The bot itself only consumes Polymarket US market data
+(events, markets, BBO quotes, 1s asset-price candles).
+
 ## Run it (dry / paper — no keys, no SDK needed)
 
 ```bash

@@ -139,6 +139,21 @@
   <div id="learnList"><p class="note">Profiles build one per resolved window while the bot runs. The self-correction is deliberately slow: sigma correction activates only after 30 lock samples, fair-probability buckets after 50 — no overreacting to noise.</p></div>
 </section>
 
+<section class="card" aria-label="Data coverage">
+  <h2>Data coverage — what market data can and cannot do</h2>
+  <table class="dcTable">
+    <thead><tr><th>Category</th><th>Use</th><th>Latency</th></tr></thead>
+    <tbody>
+      <tr><td>OHLCV</td><td>Technical analysis</td><td>Sub-second (1-5 s data)</td></tr>
+      <tr><td>Liquidity</td><td>Position sizing, slippage</td><td>1-10 s</td></tr>
+      <tr><td>Transactions</td><td>Whale detection, MEV</td><td>Sub-second</td></tr>
+      <tr><td>Token metadata</td><td>Discovery, filtering</td><td>Minutes (slow-moving)</td></tr>
+      <tr><td>Holder data</td><td>Copy trading</td><td>Minutes (slow-moving)</td></tr>
+    </tbody>
+  </table>
+  <p class="note">This bot consumes only Polymarket US market data (events, markets, BBO quotes, 1s asset-price candles). OHLCV/Transactions are sub-second, liquidity 1-10 s, token metadata/holders minutes — future integration targets.</p>
+</section>
+
 <section class="card" aria-label="Paper bot control">
   <h2>Paper bot</h2>
   <div class="btns">

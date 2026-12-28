@@ -225,6 +225,23 @@ def learning_summary():
             "calibration": calibration_summary()}
 
 
+DATA_COVERAGE = [
+    ("OHLCV", "Technical analysis", "Sub-second (1-5 s data)"),
+    ("Liquidity", "Position sizing, slippage", "1-10 s"),
+    ("Transactions", "Whale detection, MEV", "Sub-second"),
+    ("Token metadata", "Discovery, filtering", "Minutes (slow-moving)"),
+    ("Holder data", "Copy trading", "Minutes (slow-moving)"),
+]
+
+
+def data_coverage():
+    """Data categories the platform can serve, with what they power and
+    their latency (informational; this bot only consumes Polymarket US
+    market data: events, markets, BBO quotes, 1s asset-price candles)."""
+    return {"rows": [{"category": c, "use": u, "latency": l}
+                      for c, u, l in DATA_COVERAGE]}
+
+
 def live_snapshot():
     start = bot.window_start()
     now = int(time.time())
@@ -302,6 +319,7 @@ def status_snapshot(force=False):
         data["verdicts"] = verdict_summary()
         data["calibration"] = calibration_summary()
         data["learning"] = learning_summary()
+        data["data_coverage"] = data_coverage()
         data["deployment"] = bot.deployment_status()
         cur = data.get("live") or {}
         slug = cur.get("market_slug")
@@ -412,6 +430,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({**paper_summary(), "verdicts": verdict_summary(),
                                "calibration": calibration_summary(),
                                "learning": learning_summary(),
+                               "data_coverage": data_coverage(),
                                "deployment": bot.deployment_status()})
         if path == "/api/health":
             return self._json({"ok": True, "bot": bot_state()})
