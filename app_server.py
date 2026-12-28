@@ -365,6 +365,11 @@ def live_snapshot():
         "series": series,
         "signals": signals,
         "reason": debug.get("reason"),
+        "triggers": debug.get("triggers") or [],
+        "time_above_ptb_frac": debug.get("time_above_ptb_frac"),
+        "confidence": debug.get("confidence"),
+        "confidence_required": debug.get("confidence_required"),
+        "market_risk": debug.get("market_risk"),
     }
 
 
