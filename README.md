@@ -1,0 +1,81 @@
+# BTC 5-minute Polymarket US bot — paper first
+
+Built for **one market only**: Polymarket US `BTC Up or Down 5m`.
+Dry-run by default. This code has never placed a live order.
+
+## Extracted facts (docs.polymarket.us, verified live 2026-12-28)
+
+| Item | Value |
+|---|---|
+| Event slug | `btc-updown-5m-YYYY-MM-DD-HHMMz` (UTC window start) |
+| Market slug | `cpc-btc-updown-5m-YYYY-MM-DD-HHMMz` |
+| Pays | YES $1 if settlement ≥ priceToBeat, else $0 (tie → Up/YES) |
+| priceToBeat | Mean of 60 BRTI 1-second prices in the minute **before** open |
+| Settlement | Mean of 60 BRTI 1-second prices in the **last minute** of the window |
+| Index | CF Benchmarks BRTI (same prices via `/v1/asset-prices/history?assets=crypto:btc&bucket=ASSET_PRICE_BUCKET_1S`) |
+| Tick / min qty | $0.01 / 0.01 contracts |
+| Trading | 24/7; Thu 6–8am ET maintenance cancels orders, API 503 |
+| Taker fee | `θ × C × p × (1−p)`; API θ=0.0695 with **70% rebate until 2026-12-31** (net θ≈0.02085). Bot sizes with the market's gross `feeCoefficient`, credits rebate only in P&L |
+| Public data | `gateway.polymarket.us`: `/events/slug/{slug}`, `/markets/{slug}/bbo`, `/asset-prices/history` — no keys |
+| Live orders | `api.polymarket.us`, SDK `polymarket-us` (PyPI), keys `POLYMARKET_KEY_ID` / `POLYMARKET_SECRET_KEY` from polymarket.us/developer. **No sandbox — every order is real money** |
+
+Caveat found during verification: the asset-prices candle series does not
+exactly reproduce published priceToBeat/settlement (off by up to ~$4 in
+samples). The bot therefore uses the series' **own** pre-window average as
+its baseline and requires the published priceToBeat to agree on sign.
+
+## The $1-per-5-minutes math (read this before going live)
+
+Targeting **$1 profit on a win**:
+
+| Paid price | Contracts for $1 win | Stake at risk if it loses |
+|---|---|---|
+| $0.20 | ~1.3 | ~$0.27 |
+| $0.50 | ~2.0 | ~$1.02 |
+| $0.80 | ~5.1 | ~$4.10 |
+| $0.90 | ~10.2 | ~$9.20 → **skipped** by the $5 cap |
+
+So at the $5/window cap the bot only takes $1-target trades at prices ≲0.80.
+**No strategy can guarantee $1 every 5 minutes** ($288/day). What this bot
+does instead: only trades when its estimated true probability beats the ask
+by ≥8¢ after fees, sizes to $1 profit, risks at most $5/window, one trade
+per strategy per window, never doubles down. Losing windows lose the stake.
+
+## Strategies (both paper-logged, neither assumed profitable)
+
+- **A — settlement projection** (last 130s→20s): projects the settlement
+  average from locked final-minute BRTI ticks + current price, converts the
+  distance vs baseline into a probability (random-walk sigma, $3 floor),
+  buys YES or NO only if `fair − ask ≥ 0.08`, |diff| ≥ ~0.02% of BTC price,
+  published/series baselines agree on sign, price ≤ 0.85.
+- **B — cheap YES** (docs quickstart example rule): buys YES when ask ≤ $0.40.
+
+Run both in paper for **200+ windows**, then `python3 btc5m_bot.py --report`
+and only consider live if a strategy's net P&L after fees is positive with
+a real sample. Expect A to be very selective; B may lose — that is the point
+of testing cheaply.
+
+## Run it (dry / paper — no keys, no SDK needed)
+
+```bash
+cd btc5m-polymarket-bot
+python3 btc5m_bot.py --once      # one keyless check of the current window
+python3 btc5m_bot.py             # paper loop, polls every 5s, logs to logs/
+python3 btc5m_bot.py --report    # paper P&L per strategy
+python3 -m unittest -v           # sizing/projection/dry-funnel tests (fake client)
+touch STOP                       # kill switch: halts new paper trades
+```
+
+Logs: `logs/paper_trades.jsonl`, `logs/resolutions.jsonl`, `logs/orders.jsonl` (dry would-sends).
+
+## Going live (manual, operator-only — not done by any agent)
+
+1. Polymarket US account with KYC complete, funded; API keys from
+   https://polymarket.us/developer into your shell env only (never chat/code).
+2. `pip install polymarket-us`
+3. Re-confirm the parameter table at the top of `btc5m_bot.py`
+   (target $1, $5 cap, 8¢ min edge, one trade/window/strategy).
+4. Start the bot yourself with `POLYMARKET_LIVE_TRADING=1` in your shell.
+   Orders go through the single `send_order()` funnel: limit IOC,
+   `MANUAL_ORDER_INDICATOR_AUTOMATIC`, preview before create, no auto-retry.
+   Re-check the fee/rebate promo — it ends 2026-12-31.
