@@ -1440,34 +1440,63 @@ def required_confidence(remaining_s, learned, regime=None):
     historical evidence. As the window matures, the required confidence
     eases modestly because more of the 5-minute chart is known — but it
     never drops to "guess".
-    Regime-specific: high volatility requires more confidence.
+    Self-correcting: uses horizon/regime historical accuracy to tighten
+    when a horizon is unproven or underperforming.
     """
     learned = learned or {}
     profiles = int(learned.get("profiles_windows") or 0)
-    # Maturity lowers the bar slightly (max -0.08) only after real evidence.
-    maturity_bonus = clamp((profiles - CONFIDENCE_MIN_SAMPLES) / 400.0, 0.0, 1.0) * 0.08
     r = 150 if remaining_s is None else int(remaining_s)
     if r >= 210:      # first minute: learn-first, trade only on exceptional proof
-        base = 0.88
+        base = 0.90
     elif r >= 150:    # early mid
-        base = 0.80
+        base = 0.84
     elif r >= 90:     # mid window
-        base = 0.72
+        base = 0.76
     elif r >= 45:     # late mid
-        base = 0.66
+        base = 0.68
     else:             # final minute
         base = 0.62
+
+    # Maturity lowers the bar slightly only after real evidence, but never much for early entries.
+    maturity_bonus = clamp((profiles - CONFIDENCE_MIN_SAMPLES) / 500.0, 0.0, 1.0) * 0.05
+    if r >= 150:
+        maturity_bonus *= 0.25  # early entries must prove themselves
+    elif r >= 90:
+        maturity_bonus *= 0.6
+
     regime_adj = {"low_vol": -0.02, "mid_vol": 0.0, "high_vol": 0.05, "unknown": 0.0}.get(regime or "unknown", 0.0)
-    # If we have regime-specific historical accuracy, nudge slightly.
+    # Regime-specific historical accuracy nudge.
     regimes = (learned.get("regime_stats") or {})
     rs = regimes.get(regime or "", {})
     if rs.get("n", 0) >= 30 and rs.get("accuracy") is not None:
         acc = float(rs["accuracy"])
         if acc >= 0.60:
-            regime_adj -= 0.02
+            regime_adj -= 0.01
         elif acc < 0.52:
             regime_adj += 0.03
-    return round(clamp(base + regime_adj - maturity_bonus, 0.58, 0.92), 4)
+
+    # Horizon self-correction: tighten when this horizon is weak/unproven.
+    horizons = (learned.get("horizons") or {})
+    hname = horizon_bucket(r)
+    hs = horizons.get(hname, {}) or {}
+    hn = int(hs.get("n") or 0)
+    hacc = hs.get("accuracy")
+    horizon_adj = 0.0
+    if hn < 20:
+        horizon_adj += 0.04  # not enough proof yet
+    if hn >= 10 and hacc is not None:
+        hacc = float(hacc)
+        if hacc < 0.80:
+            horizon_adj += 0.05
+        elif hacc < 0.90:
+            horizon_adj += 0.02
+        elif hacc >= 0.95 and hn >= 30:
+            horizon_adj -= 0.02
+    # Extra caution for expensive early entries (common loss pattern).
+    if r >= 150:
+        horizon_adj += 0.02
+
+    return round(clamp(base + regime_adj + horizon_adj - maturity_bonus, 0.60, 0.94), 4)
 
 
 def load_learned_state():

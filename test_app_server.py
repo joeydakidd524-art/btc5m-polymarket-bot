@@ -64,10 +64,11 @@ class TestStatus(unittest.TestCase):
             ]) + "\n")
             with mock.patch.object(app, "LOGS", logs):
                 s = app.paper_summary()
-        self.assertEqual(s["resolved"], 2)
+        # A-only mode: B/C/D/F results are excluded.
+        self.assertEqual(s["resolved"], 1)
         self.assertEqual(s["per_strategy"]["A_projection"]["wins"], 1)
         self.assertGreater(s["per_strategy"]["A_projection"]["pnl_net"], 0.9)
-        self.assertLess(s["per_strategy"]["B_cheap_yes"]["pnl_net"], 0)
+        self.assertNotIn("B_cheap_yes", s["per_strategy"])
 
 
 class TestVerdictSummary(unittest.TestCase):
