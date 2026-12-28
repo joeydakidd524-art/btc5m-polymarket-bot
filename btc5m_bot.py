@@ -954,13 +954,23 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
     z = diff / sigma if sigma > 0 else 0.0
     fair_up_raw = norm_cdf(z)
     fair_up, fair_bucket_n, fair_applied = apply_learned_fair(fair_up_raw, learned)
+    # Time-above-PTB confirmation (helps avoid late reversals like 1935Z).
+    time_above_ptb_frac = None
+    try:
+        ticks = reconstruct_ticks(candles) or {int(c["timestamp"]): float(c["close"]) for c in (candles or [])}
+        win_vals = [v for t, v in ticks.items() if start <= int(t) <= now]
+        if len(win_vals) >= 30:
+            time_above_ptb_frac = sum(1 for v in win_vals if v >= ptb) / len(win_vals)
+    except Exception:
+        time_above_ptb_frac = None
     debug.update({"sigma_used": sigma, "sigma_multiplier": sigma_mult,
                   "z": z, "fair_up": fair_up, "fair_up_raw": fair_up_raw,
                   "fair_bucket_n": fair_bucket_n, "fair_corrected": fair_applied,
                   "min_abs_diff": min_abs_diff, "edge_floor": edge_floor,
                   "target_profit_usd": target_usd,
                   "projected_settlement_corrected": ptb + diff,
-                  "diff_vs_published_ptb": proj["projected_settlement"] - ptb})
+                  "diff_vs_published_ptb": proj["projected_settlement"] - ptb,
+                  "time_above_ptb_frac": round(time_above_ptb_frac, 4) if time_above_ptb_frac is not None else None})
 
     # Regime (volatility) for regime-specific thresholds.
     regime = "unknown"
@@ -1031,9 +1041,24 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             if not (edge >= edge_floor and abs(diff) >= min_abs_diff
                     and agree and paid <= 0.85):
                 continue
-            if conf < req:
+            local_req = req
+            tap = time_above_ptb_frac
+            if tap is not None and remaining <= 240:
+                if side == "YES":
+                    if tap < 0.40:
+                        debug[f"skip_{side}"] = f"time above PTB too weak for UP ({tap*100:.0f}% < 40%)"
+                        continue
+                    if tap < 0.55:
+                        local_req = req + 0.05
+                else:  # NO
+                    if tap > 0.60:
+                        debug[f"skip_{side}"] = f"time above PTB too strong for DOWN ({tap*100:.0f}% > 60%)"
+                        continue
+                    if tap > 0.45:
+                        local_req = req + 0.05
+            if conf < local_req:
                 debug[f"skip_{side}"] = (
-                    f"confidence {conf:.2f} < required {req:.2f} "
+                    f"confidence {conf:.2f} < required {local_req:.2f} "
                     f"for {horizon_bucket(remaining)} ({conf_reason})")
                 continue
             if _add_a(side, fair, paid, forced=False):
@@ -1539,9 +1564,9 @@ def required_confidence(remaining_s, learned, regime=None):
     elif r >= 90:     # mid window
         base = 0.76
     elif r >= 45:     # late mid
-        base = 0.68
+        base = 0.72
     else:             # final minute
-        base = 0.62
+        base = 0.66
 
     # Maturity lowers the bar slightly only after real evidence, but never much for early entries.
     maturity_bonus = clamp((profiles - CONFIDENCE_MIN_SAMPLES) / 500.0, 0.0, 1.0) * 0.05
