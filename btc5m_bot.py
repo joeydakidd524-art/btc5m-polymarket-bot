@@ -1174,11 +1174,21 @@ def sweep_signals(debug, market, learned=None):
 
     # Evaluate both sides and keep best qualifying 98/99% candidate.
     candidates = []
+    # Fallback executable/limit price when ask is missing (user-enabled).
+    outcome_yes = None
+    try:
+        ops = market.get("outcomePrices") or []
+        if ops:
+            outcome_yes = float(ops[0])
+    except Exception:
+        outcome_yes = None
+    yes_buy = ask_yes if ask_yes is not None else (outcome_yes if (outcome_yes is not None and outcome_yes >= 0.85) else bid_yes)
+    no_buy = (1.0 - bid_yes) if bid_yes is not None else ((1.0 - outcome_yes) if outcome_yes is not None else None)
     sides = []
-    if ask_yes is not None:
-        sides.append(("YES", fair_up, ask_yes))
-    if bid_yes is not None:
-        sides.append(("NO", 1.0 - fair_up, 1.0 - bid_yes))
+    if yes_buy is not None:
+        sides.append(("YES", fair_up, yes_buy))
+    if no_buy is not None:
+        sides.append(("NO", 1.0 - fair_up, no_buy))
     for side, true_prob, paid in sides:
         if paid is None or paid <= 0 or paid > SWEEP_MAX_PRICE:
             continue
