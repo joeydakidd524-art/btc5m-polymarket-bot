@@ -2320,58 +2320,64 @@ def run_loop(max_windows=None):
                         print(f"VERDICT {verdict['action']} {market['slug']} "
                               f"rem={rem}s conf={verdict.get('confidence')} "
                               f"fair_up={verdict.get('fair_up')} {verdict['reason']}", flush=True)
-            # resolve windows that ended ~75s ago
-            old = start - 300
-            ev_old = fetch_market(old)
-            if ev_old:
-                apt = ev_old.get("assetPriceTerms") or {}
-                ptb, settle = _px(apt.get("priceToBeat")), _px(apt.get("settlementPrice"))
-                if settle is not None and ptb is not None:
-                    known = {r["market_slug"] for r in
-                             _load_jsonl(LOG_DIR / "resolutions.jsonl")}
-                    if ev_old["slug"] not in known:
-                        _append_jsonl(LOG_DIR / "resolutions.jsonl",
-                                      {"market_slug": ev_old["slug"],
-                                       "priceToBeat": ptb, "settlementPrice": settle})
-                        # Calibration + behaviour profile + slow self-correction.
-                        # Best-effort: the resolution above is already saved.
-                        try:
-                            cs = fetch_brti_candles(old - 180, old + 300)
-                            by = reconstruct_ticks(cs) or \
-                                {int(c["timestamp"]): float(c["close"]) for c in cs}
-                            pre = [by[t] for t in range(old - 60, old) if t in by]
-                            fin = [by[t] for t in range(old + 240, old + 300) if t in by]
-                            if len(pre) >= 30 and len(fin) >= 30:
-                                ptb_s = sum(pre) / len(pre)
-                                set_s = sum(fin) / len(fin)
-                                _append_jsonl(LOG_DIR / "calibration.jsonl", {
-                                    "market_slug": ev_old["slug"],
-                                    "ptb_published": ptb, "ptb_series": round(ptb_s, 2),
-                                    "settle_published": settle,
-                                    "settle_series": round(set_s, 2),
-                                    "err_diff": round((set_s - ptb_s) - (settle - ptb), 2),
-                                    "err_ptb": round(ptb_s - ptb, 2),
-                                    "err_settle": round(set_s - settle, 2)})
-                            verdict_row = next(
-                                (v for v in _load_jsonl(LOG_DIR / "verdicts.jsonl")
-                                 if v["market_slug"] == ev_old["slug"]), None)
-                            snaps_old = snaps_by_window.get(old, [])
-                            profile = build_profile(ev_old["slug"], old, ptb, settle,
-                                                    cs, snaps_old, verdict_row)
-                            _append_jsonl(LOG_DIR / "window_profiles.jsonl", profile)
-                            learned = compute_learned(
-                                _load_jsonl(LOG_DIR / "window_profiles.jsonl"),
-                                verdicts=_load_jsonl(LOG_DIR / "verdicts.jsonl"),
-                                resolutions={r["market_slug"]: (r["priceToBeat"], r["settlementPrice"])
-                                             for r in _load_jsonl(LOG_DIR / "resolutions.jsonl")},
-                                paper_trades=_load_jsonl(LOG_DIR / "paper_trades.jsonl"))
-                            save_learned_state(learned)
-                            print(f"PROFILE {ev_old['slug']} up={profile['outcome_up']} "
-                                  f"total={profile['total_diff']:+.2f} "
-                                  f"learned sigma x{learned['sigma_multiplier']} "
-                                  f"(n={learned['profiles_windows']})", flush=True)
-                        except Exception:
-                            pass  # profile/calibration best-effort; resolution saved
+            # Resolve ended windows quickly (save resolution first for instant P&L).
+            for old in (start - 300, start - 600, start - 900):
+                try:
+                    ev_old = fetch_market(old)
+                    if not ev_old:
+                        continue
+                    apt = ev_old.get("assetPriceTerms") or {}
+                    ptb, settle = _px(apt.get("priceToBeat")), _px(apt.get("settlementPrice"))
+                    if settle is None or ptb is None:
+                        continue
+                    known = {r["market_slug"] for r in _load_jsonl(LOG_DIR / "resolutions.jsonl")}
+                    if ev_old["slug"] in known:
+                        continue
+                    _append_jsonl(LOG_DIR / "resolutions.jsonl",
+                                  {"market_slug": ev_old["slug"],
+                                   "priceToBeat": ptb, "settlementPrice": settle})
+                    print(f"RESOLVED {ev_old['slug']} settle={settle} ptb={ptb}", flush=True)
+                    # Calibration + behaviour profile + slow self-correction.
+                    # Best-effort: the resolution above is already saved.
+                    try:
+                        cs = fetch_brti_candles(old - 180, old + 300)
+                        by = reconstruct_ticks(cs) or \
+                            {int(c["timestamp"]): float(c["close"]) for c in cs}
+                        pre = [by[t] for t in range(old - 60, old) if t in by]
+                        fin = [by[t] for t in range(old + 240, old + 300) if t in by]
+                        if len(pre) >= 30 and len(fin) >= 30:
+                            ptb_s = sum(pre) / len(pre)
+                            set_s = sum(fin) / len(fin)
+                            _append_jsonl(LOG_DIR / "calibration.jsonl", {
+                                "market_slug": ev_old["slug"],
+                                "ptb_published": ptb, "ptb_series": round(ptb_s, 2),
+                                "settle_published": settle,
+                                "settle_series": round(set_s, 2),
+                                "err_diff": round((set_s - ptb_s) - (settle - ptb), 2),
+                                "err_ptb": round(ptb_s - ptb, 2),
+                                "err_settle": round(set_s - settle, 2)})
+                        verdict_row = next(
+                            (v for v in _load_jsonl(LOG_DIR / "verdicts.jsonl")
+                             if v["market_slug"] == ev_old["slug"]), None)
+                        snaps_old = snaps_by_window.get(old, [])
+                        profile = build_profile(ev_old["slug"], old, ptb, settle,
+                                                cs, snaps_old, verdict_row)
+                        _append_jsonl(LOG_DIR / "window_profiles.jsonl", profile)
+                        learned = compute_learned(
+                            _load_jsonl(LOG_DIR / "window_profiles.jsonl"),
+                            verdicts=_load_jsonl(LOG_DIR / "verdicts.jsonl"),
+                            resolutions={r["market_slug"]: (r["priceToBeat"], r["settlementPrice"])
+                                         for r in _load_jsonl(LOG_DIR / "resolutions.jsonl")},
+                            paper_trades=_load_jsonl(LOG_DIR / "paper_trades.jsonl"))
+                        save_learned_state(learned)
+                        print(f"PROFILE {ev_old['slug']} up={profile['outcome_up']} "
+                              f"total={profile['total_diff']:+.2f} "
+                              f"learned sigma x{learned['sigma_multiplier']} "
+                              f"(n={learned['profiles_windows']})", flush=True)
+                    except Exception:
+                        pass  # profile/calibration best-effort; resolution saved
+                except Exception:
+                    pass
         except Exception as e:  # keep the paper loop alive; never retry orders here
             print(f"poll error (continuing): {type(e).__name__}: {e}", file=sys.stderr)
         # Poll faster inside the trade/verdict zone (BBO can lag; 2s > 5s there)

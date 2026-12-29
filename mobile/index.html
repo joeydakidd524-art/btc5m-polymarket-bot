@@ -886,7 +886,8 @@ setInterval(()=>{
   const rem = clockEnd ? Math.max(0, clockEnd - nowServer()) : 999;
   // Around window rollover, force fast refresh so the next 5m chart appears immediately.
   const rollover = clockEnd ? (nowServer() >= clockEnd - 1) : false;
-  const interval = rollover ? 1000 : (!streamConnected ? (rem <= 150 ? 1500 : 2500) : 4000);
+  const freshWindow = rem >= 210; // just after rollover: catch settlement/calibration quickly
+  const interval = rollover ? 1000 : (!streamConnected ? (rem <= 150 || freshWindow ? 1500 : 2500) : (freshWindow || rem <= 150 ? 2000 : 4000));
   if (rollover && now - lastRolloverFetch > 1200){
     lastRolloverFetch = now;
     lastPollAt = now;
