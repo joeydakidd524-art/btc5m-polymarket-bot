@@ -1947,6 +1947,12 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             # Very expensive entries need full edge (bad R/R).
             if paid >= 0.85:
                 local_edge_floor = max(local_edge_floor, edge_floor + 0.01)
+            # Value-opportunity: big mispricing on cheap side can be taken small.
+            # Keeps fundamentals (edge+agreement+diff) but relaxes confidence gate modestly.
+            value_mode = False
+            if edge >= 0.12 and paid <= 0.35 and agree and abs(diff) >= min_abs_diff:
+                local_edge_floor = min(local_edge_floor, 0.10)
+                value_mode = True
             if not (edge >= local_edge_floor and abs(diff) >= min_abs_diff
                     and agree and paid <= 0.85):
                 continue
@@ -2002,9 +2008,14 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                                 continue
                             if paid > 0.75:
                                 local_req = max(local_req, req + 0.10)
-            if conf < local_req:
+            effective_req = local_req
+            if value_mode:
+                # Opportunistic small value trade: big edge on cheap side.
+                effective_req = max(0.45, local_req - 0.15)
+                debug[f"value_mode_{side}"] = True
+            if conf < effective_req:
                 debug[f"skip_{side}"] = (
-                    f"confidence {conf:.2f} < required {local_req:.2f} "
+                    f"confidence {conf:.2f} < required {effective_req:.2f} "
                     f"for {horizon_bucket(remaining)} ({conf_reason})")
                 continue
             blocked, triggers = evaluate_triggers(debug, side=side, paid=paid, fair=fair)
