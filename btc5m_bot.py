@@ -1437,7 +1437,7 @@ def evaluate_triggers(debug, side=None, paid=None, fair=None):
     if tap is not None and side == "NO" and tap > 0.65:
         triggers.append({"name":"tap_contradiction_down","level":"block","detail":f"DOWN contradicted: {tap*100:.0f}% time above PTB"})
         blocked = True
-    if paid is not None and paid >= 0.85:
+    if paid is not None and paid >= 0.995:
         triggers.append({"name":"too_expensive","level":"block","detail":f"paid {paid:.2f} too expensive"})
         blocked = True
     if z < 0.75 and rem is not None and rem <= 120:
@@ -1954,7 +1954,11 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 local_edge_floor = min(local_edge_floor, 0.10)
                 value_mode = True
             if not (edge >= local_edge_floor and abs(diff) >= min_abs_diff
-                    and agree and paid <= 0.85):
+                    and agree and paid <= 0.99):
+                continue
+            # User preference: only high-probability trades (>=93%).
+            if fair < 0.93:
+                debug[f"skip_{side}"] = f"fair prob {fair:.2f} below 93% minimum"
                 continue
             local_req = req
             # Self-correct from actual losses: tighten when this bucket has repeated losses.
