@@ -848,6 +848,9 @@ def deployment_status():
             slips.append(float(cur) - float(t["paid_price"]))
     cal = calibration_brier_report(verdicts, resolutions)
     wf = walk_forward_backtest()
+    learned = load_learned_state()
+    health = (learned.get("self_learning_health") or {})
+    learned_cal = (learned.get("calibration") or {})
     return {
         "stage": "paper_forward_test" if not live_orders else "micro_live",
         "paper_trades_total": len(trades),
@@ -867,6 +870,20 @@ def deployment_status():
         "brier": cal.get("brier"),
         "calibration": cal,
         "walk_forward": wf.get("summary"),
+        "self_learning": {
+            "automated": True,
+            "healthy": health.get("healthy"),
+            "issues": health.get("issues", []),
+            "updated_at": learned.get("updated_at"),
+            "profiles_windows": learned.get("profiles_windows"),
+            "sigma_multiplier": learned.get("sigma_multiplier"),
+            "sigma_samples": learned.get("sigma_samples"),
+            "verdict_brier": learned_cal.get("verdict_brier"),
+            "verdict_brier_samples": learned_cal.get("verdict_samples"),
+            "trade_stats": learned.get("trade_stats"),
+            "horizons_tracked": len((learned.get("horizons") or {})),
+            "trade_horizons_tracked": len((learned.get("trade_horizons") or {})),
+        },
         "micro_live_guards": {
             "POLYMARKET_LIVE_TRADING": os.environ.get("POLYMARKET_LIVE_TRADING") == "1",
             "POLYMARKET_MICRO_LIVE_CONFIRMED": os.environ.get("POLYMARKET_MICRO_LIVE_CONFIRMED") == "1",
@@ -1922,7 +1939,46 @@ def compute_learned(profiles, verdicts=None, resolutions=None, paper_trades=None
     out_regimes = {k: {"n": v["n"], "accuracy": round(v["correct"] / v["n"], 4) if v["n"] else None}
                    for k, v in regime_stats.items()}
 
+    # Calibration / Brier from resolved verdicts (self-learning quality signal).
+    brier_sum = brier_n = 0
+    for v in (verdicts or []):
+        r = res.get(v.get("market_slug"))
+        fair = v.get("fair_up")
+        if not r or fair is None:
+            continue
+        ptb, settle = r
+        outcome = 1.0 if settle >= ptb - 1e-9 else 0.0
+        brier_sum += (float(fair) - outcome) ** 2
+        brier_n += 1
+    calibration = {
+        "verdict_brier": round(brier_sum / brier_n, 4) if brier_n else None,
+        "verdict_samples": brier_n,
+        "note": "Lower Brier is better (0 perfect, 0.25 coin-flip). Used as self-learning health signal.",
+    }
+
+    # Actual-trade outcome horizon summary (most important for the gate).
+    trade_horizons = {k: v for k, v in out_horizons.items() if k.startswith("trade_")}
+
+    # Self-learning health: is the system actually learning and fresh?
+    has_sigma = n_sig >= SIGMA_MIN_SAMPLES
+    has_buckets = any((b.get("n") or 0) >= FAIR_BUCKET_MIN_SAMPLES for b in out_buckets.values())
+    has_horizons = any((h.get("n") or 0) >= CONFIDENCE_MIN_SAMPLES
+                       for name, h in out_horizons.items() if not name.startswith("profile_"))
+    has_trade_outcomes = int(trade_stats.get("n") or 0) > 0
+    health_issues = []
+    if not has_sigma:
+        health_issues.append(f"sigma_unproven({n_sig}/{SIGMA_MIN_SAMPLES})")
+    if not has_buckets:
+        health_issues.append("no_fair_bucket_mature_yet")
+    if not has_horizons:
+        health_issues.append("horizon_unproven")
+    if not has_trade_outcomes:
+        health_issues.append("no_trade_outcomes")
+    if calibration["verdict_brier"] is not None and calibration["verdict_brier"] > 0.20:
+        health_issues.append(f"brier_high({calibration['verdict_brier']})")
+
     return {
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "profiles_windows": len(profiles or []),
         "sigma_samples": n_sig,
         "sigma_ratio_ema": round(ema, 4),
@@ -1930,9 +1986,21 @@ def compute_learned(profiles, verdicts=None, resolutions=None, paper_trades=None
         if n_sig >= SIGMA_MIN_SAMPLES else 1.0,
         "fair_buckets": out_buckets,
         "horizons": out_horizons,
+        "trade_horizons": trade_horizons,
         "regime_stats": out_regimes,
         "trade_stats": trade_stats,
         "loss_patterns": loss_patterns,
+        "calibration": calibration,
+        "self_learning_health": {
+            "healthy": len(health_issues) == 0,
+            "issues": health_issues,
+            "sigma_ready": has_sigma,
+            "fair_bucket_ready": has_buckets,
+            "horizon_ready": has_horizons,
+            "trade_outcomes_ready": has_trade_outcomes,
+            "automated": True,
+            "update_trigger": "on_every_window_resolution + startup_recompute",
+        },
         "min_samples": {"sigma": SIGMA_MIN_SAMPLES, "fair_bucket": FAIR_BUCKET_MIN_SAMPLES,
                         "confidence": CONFIDENCE_MIN_SAMPLES},
     }
@@ -1977,13 +2045,35 @@ def trade_confidence(debug, learned, remaining_s):
     h_maturity = clamp(h_n / CONFIDENCE_MIN_SAMPLES, 0.0, 1.0)
     h_quality = clamp(((float(h_acc) - 0.5) / 0.4), 0.0, 1.0) if h_acc is not None else 0.0
 
+    # Actual trade outcomes for this horizon (real P&L ground truth) — strongest evidence.
+    trade_h = horizons.get("trade_" + hname) or {}
+    th_n = int(trade_h.get("n") or 0)
+    th_acc = trade_h.get("high_conf_accuracy") if trade_h.get("high_conf_n", 0) >= 5 else trade_h.get("accuracy")
+    th_maturity = clamp(th_n / 15.0, 0.0, 1.0)
+    th_quality = clamp(((float(th_acc) - 0.5) / 0.4), 0.0, 1.0) if th_acc is not None else 0.0
+
+    # Calibration / Brier health (from verdict predictions vs outcomes).
+    cal = (learned.get("calibration") or {})
+    brier = cal.get("verdict_brier")
+    brier_n = int(cal.get("verdict_samples") or 0)
+    # Brier 0.25 ~ coin flip; <0.15 good; >0.22 weak. Neutral when unknown.
+    if brier is not None and brier_n >= 20:
+        cal_quality = clamp((0.25 - float(brier)) / 0.15, 0.0, 1.0)
+    else:
+        cal_quality = 0.5
+
     # Combine: signal strength matters, but historical evidence gates it.
-    evidence = (0.35 * sigma_maturity + 0.20 * sigma_quality +
-                0.20 * bucket_maturity + 0.25 * (0.5 * h_maturity + 0.5 * h_quality))
+    # Trade-outcome evidence gets explicit weight when available.
+    horizon_evidence = (0.55 * (0.5 * h_maturity + 0.5 * h_quality) +
+                        0.45 * (0.5 * th_maturity + 0.5 * th_quality))
+    evidence = (0.30 * sigma_maturity + 0.15 * sigma_quality +
+                0.15 * bucket_maturity + 0.25 * horizon_evidence +
+                0.15 * cal_quality)
     score = clamp(0.45 * directional + 0.20 * edge_strength + 0.35 * evidence, 0.0, 1.0)
     reason = (f"dir={directional:.2f} edge={edge_strength:.2f} "
               f"sigma_n={sigma_n} bucket_n={bucket_n} "
-              f"h={hname} h_n={h_n} h_acc={h_acc}")
+              f"h={hname} h_n={h_n} h_acc={h_acc} "
+              f"trade_n={th_n} trade_acc={th_acc} brier={brier}")
     return round(score, 4), reason
 
 
@@ -2046,6 +2136,36 @@ def required_confidence(remaining_s, learned, regime=None):
             horizon_adj += 0.02
         elif hacc >= 0.95 and hn >= 30:
             horizon_adj -= 0.02
+
+    # Actual trade outcomes for this horizon (strongest self-correction signal).
+    th = horizons.get("trade_" + hname, {}) or {}
+    th_n = int(th.get("n") or 0)
+    th_acc = th.get("accuracy")
+    if th_n >= 3 and th_acc is not None:
+        th_acc = float(th_acc)
+        if th_acc < 0.50:
+            horizon_adj += 0.10   # real losses: require much stronger proof
+        elif th_acc < 0.70:
+            horizon_adj += 0.05
+        elif th_acc < 0.85:
+            horizon_adj += 0.02
+        elif th_acc >= 0.93 and th_n >= 20:
+            horizon_adj -= 0.01   # proven by real trades
+    elif th_n > 0 and th_n < 3:
+        horizon_adj += 0.02  # some trade data but not enough to trust
+
+    # Calibration health: when model predictions are poorly calibrated, be stricter.
+    cal = (learned.get("calibration") or {})
+    brier = cal.get("verdict_brier")
+    brier_n = int(cal.get("verdict_samples") or 0)
+    if brier is not None and brier_n >= 30:
+        if float(brier) > 0.22:
+            horizon_adj += 0.03
+        elif float(brier) > 0.18:
+            horizon_adj += 0.01
+        elif float(brier) < 0.10:
+            horizon_adj -= 0.01
+
     # Extra caution for expensive early entries (common loss pattern).
     if r >= 150:
         horizon_adj += 0.02
@@ -2073,6 +2193,27 @@ def save_learned_state(state):
     tmp.replace(LOG_DIR / "learned.json")
 
 
+def refresh_learned_state(save=True):
+    """Recompute learned state from the full historical log record.
+
+    This keeps the model/confidence gate/calibration in sync with all data,
+    including after restarts or code upgrades. Safe to call often.
+    """
+    profiles = _load_jsonl(LOG_DIR / "window_profiles.jsonl")
+    verdicts = _load_jsonl(LOG_DIR / "verdicts.jsonl")
+    resolutions = {r["market_slug"]: (r["priceToBeat"], r["settlementPrice"])
+                   for r in _load_jsonl(LOG_DIR / "resolutions.jsonl")}
+    paper_trades = _load_jsonl(LOG_DIR / "paper_trades.jsonl")
+    state = compute_learned(profiles, verdicts=verdicts, resolutions=resolutions,
+                            paper_trades=paper_trades)
+    if save:
+        try:
+            save_learned_state(state)
+        except Exception:
+            pass
+    return state
+
+
 def report():
     trades = _load_jsonl(LOG_DIR / "paper_trades.jsonl")
     settled = _load_jsonl(LOG_DIR / "resolutions.jsonl")
@@ -2089,19 +2230,28 @@ def report():
     if not done:
         print("No resolved paper trades yet — run the bot (dry) across windows first.")
     # Self-correction evidence (steady record, slow gated corrections)
-    learned = load_learned_state()
+    learned = refresh_learned_state(save=True)
     profiles = _load_jsonl(LOG_DIR / "window_profiles.jsonl")
-    cal = _load_jsonl(LOG_DIR / "calibration.jsonl")
-    recon_cal = [c for c in cal if abs(c.get("err_diff", 99)) < 1.0]
+    calrows = _load_jsonl(LOG_DIR / "calibration.jsonl")
+    recon_cal = [c for c in calrows if abs(c.get("err_diff", 99)) < 1.0]
+    cal = (learned.get("calibration") or {})
+    health = (learned.get("self_learning_health") or {})
     print(f"learning: {len(profiles)} window profiles · "
           f"sigma x{learned.get('sigma_multiplier', 1.0)} "
           f"(samples={learned.get('sigma_samples', 0)}, "
           f"EMA ratio={learned.get('sigma_ratio_ema', '—')}) · "
-          f"recon calibration exact on {len(recon_cal)}/{len(cal)} windows")
+          f"recon calibration exact on {len(recon_cal)}/{len(calrows)} windows · "
+          f"verdict brier={cal.get('verdict_brier')} (n={cal.get('verdict_samples')})")
     for k in sorted((learned.get("fair_buckets") or {}).keys()):
         b = learned["fair_buckets"][k]
         print(f"  fair bucket {int(k)*10}-{int(k)*10+10}%: n={b['n']} "
               f"model {b['avg_fair']*100:.0f}% -> empirical UP {b['empirical_up']*100:.0f}%")
+    print("  horizons:")
+    for name, h in sorted((learned.get("horizons") or {}).items()):
+        if (h.get("n") or 0) <= 0:
+            continue
+        print(f"    {name}: n={h['n']} acc={h.get('accuracy')} brier={h.get('brier')} high_conf={h.get('high_conf_accuracy')}")
+    print(f"  self-learning health: healthy={health.get('healthy')} automated={health.get('automated')} issues={health.get('issues')}")
     ds = deployment_status()
     print(f"forward-test: stage={ds['stage']} resolved={ds['paper_trades_resolved']} "
           f"win_rate={ds['paper_win_rate']} net_pnl=${ds['paper_net_pnl_after_rebate']} "
@@ -2198,15 +2348,24 @@ def run_loop(max_windows=None):
     a_trades = {t["market_slug"]: t for t in _load_jsonl(LOG_DIR / "paper_trades.jsonl")
                 if t.get("strategy") == "A_projection"}
     verdicts_done = {v["market_slug"] for v in _load_jsonl(LOG_DIR / "verdicts.jsonl")}
-    learned = load_learned_state()
+    # Recompute from full logs on startup so model/confidence/calibration/horizons
+    # are always up to date (and upgraded after code changes) — automated self-learning.
+    learned = refresh_learned_state(save=True)
+    if not learned.get("profiles_windows"):
+        learned = load_learned_state()
+    health = (learned.get("self_learning_health") or {})
+    cal = (learned.get("calibration") or {})
     print(f"learned state: sigma x{learned.get('sigma_multiplier', 1.0)} "
-          f"from {learned.get('profiles_windows', 0)} profiled windows", flush=True)
+          f"from {learned.get('profiles_windows', 0)} profiled windows | "
+          f"brier={cal.get('verdict_brier')} n={cal.get('verdict_samples')} | "
+          f"healthy={health.get('healthy')} issues={health.get('issues')}", flush=True)
     snaps_by_window = {}
     best_forced = {}  # market_slug -> best forced candidate (wait for peak confidence)
     windows_done = 0
     cur_start = None
     last_whale = 0
     whale_flow = None
+    last_learn_refresh = time.time()
     print("BTC 5m paper bot running DRY (no live orders will be sent). "
           "Ctrl-C to stop.")
     while True:
@@ -2217,6 +2376,19 @@ def run_loop(max_windows=None):
         if ks.get("triggered"):
             print(f"KILL SWITCH: {ks['reason']} — halting.", flush=True)
             return
+        # Periodic safety-net refresh (automated self-learning stays fresh even if
+        # a resolution was missed or code/schema changed).
+        if time.time() - last_learn_refresh >= 1800:
+            try:
+                learned = refresh_learned_state(save=True)
+                last_learn_refresh = time.time()
+                h = (learned.get("self_learning_health") or {})
+                cal = (learned.get("calibration") or {})
+                print(f"LEARN REFRESH sigma x{learned.get('sigma_multiplier',1.0)} "
+                      f"windows={learned.get('profiles_windows',0)} "
+                      f"brier={cal.get('verdict_brier')} healthy={h.get('healthy')}", flush=True)
+            except Exception:
+                last_learn_refresh = time.time()
         start = window_start()
         if cur_start != start:
             cur_start = start
