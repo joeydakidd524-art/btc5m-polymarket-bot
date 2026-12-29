@@ -155,24 +155,36 @@ public class MainActivity extends Activity {
         web.setFocusableInTouchMode(true);
         getWindow().setStatusBarColor(0xFF0B0E14);
         getWindow().setNavigationBarColor(0xFF0B0E14);
-        final String localUrl = "file:///android_asset/index.html";
+        final String localFileUrl = "file:///android_asset/index.html";
+        final String localServerUrl = "http://127.0.0.1:8765";
+        final String bakedRemote = (BAKED_SERVER_URL != null && BAKED_SERVER_URL.startsWith("http")) ? BAKED_SERVER_URL : "";
         web.setWebViewClient(new WebViewClient() {
+            private boolean triedRemote = false;
+            private void fallback(WebView v, String failingUrl) {
+                try {
+                    if (failingUrl == null) return;
+                    if (failingUrl.startsWith(localServerUrl) && bakedRemote.length() > 0 && !triedRemote) {
+                        triedRemote = true;
+                        v.stopLoading(); v.loadUrl(bakedRemote); return;
+                    }
+                    if (!failingUrl.startsWith("file:")) {
+                        v.stopLoading(); v.loadUrl(localFileUrl);
+                    }
+                } catch (Exception ignored) {}
+            }
             @Override public boolean onRenderProcessGone(WebView v,
                     android.webkit.RenderProcessGoneDetail detail) {
                 try { recreate(); } catch (Exception ignored) {}
                 return true;
             }
             @Override public void onReceivedError(WebView v, int code, String desc, String failingUrl) {
-                if (failingUrl != null && !failingUrl.startsWith("file:")) {
-                    try { v.stopLoading(); v.loadUrl(localUrl); } catch (Exception ignored) {}
-                }
+                fallback(v, failingUrl);
             }
             @Override public void onReceivedError(WebView v, android.webkit.WebResourceRequest req,
                     android.webkit.WebResourceError err) {
                 try {
-                    if (req != null && req.isForMainFrame() && req.getUrl() != null
-                            && !"file".equals(req.getUrl().getScheme())) {
-                        v.stopLoading(); v.loadUrl(localUrl);
+                    if (req != null && req.isForMainFrame() && req.getUrl() != null) {
+                        fallback(v, req.getUrl().toString());
                     }
                 } catch (Exception ignored) {}
             }
@@ -189,7 +201,7 @@ public class MainActivity extends Activity {
                 new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
                 NOTIF_PERM_REQUEST); } catch (Exception ignored) {}
         }
-        String startUrl = (BAKED_SERVER_URL != null && BAKED_SERVER_URL.startsWith("http")) ? BAKED_SERVER_URL : localUrl;
+        String startUrl = (bakedRemote.length() > 0) ? localServerUrl : localFileUrl;
         web.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
         web.loadUrl(startUrl);
         setContentView(web);
