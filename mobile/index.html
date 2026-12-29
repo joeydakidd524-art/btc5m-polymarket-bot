@@ -554,20 +554,31 @@ function render(d){
 
   const per = paper.per_strategy || {};
   const names = {
-    A_projection:["A · Projection","full window, confidence-backed (only strategy)"],
-    A_sweep_high_certainty:["Sweep","late 94-99% high-value lane (every-window target, strict guards)"]
+    A_projection:["A · Projection","full window, confidence-backed (includes sweep)"],
   };
-  const keys = [...Object.keys(names), ...Object.keys(per).filter(k=>!names[k])];
+  // Merge sweep into A_projection for display (sweep is an A lane).
+  const merged = JSON.parse(JSON.stringify(per || {}));
+  const sw = merged["A_sweep_high_certainty"];
+  if (sw) {
+    const a = merged["A_projection"] || {n:0,wins:0,losses:0,pnl_net:0};
+    a.n = (a.n||a.trades||0) + (sw.n||sw.trades||0);
+    a.wins = (a.wins||0) + (sw.wins||0);
+    a.losses = (a.losses||0) + (sw.losses||Math.max(0,(sw.n||0)-(sw.wins||0)));
+    a.pnl_net = (a.pnl_net||0) + (sw.pnl_net||0);
+    merged["A_projection"] = a;
+    delete merged["A_sweep_high_certainty"];
+  }
+  const keys = [...Object.keys(names), ...Object.keys(merged).filter(k=>!names[k])];
   $("stratList").innerHTML = keys.map(k => {
     const label = names[k] || [k.replace(/_/g," "), "strategy"];
-    const s = per[k];
+    const s = merged[k];
     if (!s) return `<div class="strat"><div><div class="nm">${label[0]}</div><div class="ds">${label[1]}</div></div><div class="amt"><b>—</b><span class="s">no trades yet</span></div></div>`;
     const pnl = s.pnl_net, cls = pnl >= 0 ? "up" : "down";
-    const wr = (s.wins + s.losses) > 0 ? ((s.wins / (s.wins + s.losses)) * 100).toFixed(0) + "%" : "—";
     const n = s.n ?? s.trades ?? 0;
     const wins = s.wins ?? 0;
     const losses = s.losses ?? Math.max(0, n - wins);
-    const rate = wr !== "—" ? wr : (n ? ((wins/n)*100).toFixed(0)+"%" : "—");
+    const wr = (wins + losses) > 0 ? ((wins / (wins + losses)) * 100).toFixed(0) + "%" : (n ? ((wins/n)*100).toFixed(0)+"%" : "—");
+    const rate = wr;
     return `<div class="strat"><div><div class="nm">${label[0]}</div><div class="ds">${label[1]} · ${n} trades · ${wins}W/${losses}L · win rate ${rate}</div></div><div class="amt"><b class="${cls}">${pnl>=0?"+":""}${fmt$(pnl).replace("$","$")}</b><span class="s">pnl</span></div></div>`;
   }).join("");
 
