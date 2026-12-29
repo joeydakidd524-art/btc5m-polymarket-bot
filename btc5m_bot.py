@@ -73,12 +73,15 @@ MIN_EDGE_HARD_FLOOR = 0.04      # learning can never go below 4c edge after fees
 MIN_EDGE_HARD_CEIL = 0.10       # ...or above 10c
 TARGET_PROFIT_MIN = 0.50        # legacy learned bounds (not used as hard target)
 TARGET_PROFIT_MAX = 2.00
-A_MIN_STAKE_USD = float(os.environ.get("A_MIN_STAKE_USD", "0.50"))
+A_MIN_STAKE_USD = float(os.environ.get("A_MIN_STAKE_USD", "1.00"))
 A_MAX_STAKE_USD = float(os.environ.get("A_MAX_STAKE_USD", str(MAX_STAKE_PER_WINDOW)))
+if A_MIN_STAKE_USD < 1.00:
+    A_MIN_STAKE_USD = 1.00
 
 # High-certainty "sweep / loose change" lane (separate from Strategy A $1-target).
 # Targets 94-99% near-expiry positions; one trade per 5m window when possible.
 SWEEP_ENABLED = os.environ.get("SWEEP_ENABLED", "1") == "1"
+SWEEP_MIN_STAKE_USD = float(os.environ.get("SWEEP_MIN_STAKE_USD", "3.00"))
 SWEEP_MAX_STAKE_USD = float(os.environ.get("SWEEP_MAX_STAKE_USD", "10.00"))
 SWEEP_MAX_PRICE = float(os.environ.get("SWEEP_MAX_PRICE", "0.995"))
 SWEEP_MIN_TRUE_PROB = float(os.environ.get("SWEEP_MIN_TRUE_PROB", "0.94"))
@@ -1719,7 +1722,10 @@ def sweep_signals(debug, market, learned=None):
         sweep_cap = SWEEP_MAX_STAKE_USD
         if available_usd is not None:
             sweep_cap = min(sweep_cap, max(0.0, float(available_usd) - 0.05))
-        sized = size_for_fixed_stake(paid, theta, sweep_cap)
+        sweep_stake = max(SWEEP_MIN_STAKE_USD, min(sweep_cap, SWEEP_MAX_STAKE_USD))
+        if sweep_cap < SWEEP_MIN_STAKE_USD:
+            continue
+        sized = size_for_fixed_stake(paid, theta, sweep_stake)
         if not sized:
             continue
         contracts, gross_stake, net_profit_pc = sized
@@ -1910,11 +1916,11 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 strength = min(1.0, (conf_surplus / 0.20) * 0.6 + min(1.0, edge_surplus / 0.10) * 0.4)
                 planned_stake = A_MIN_STAKE_USD + (A_MAX_STAKE_USD - A_MIN_STAKE_USD) * strength
                 planned_stake = min(spend_cap, max(A_MIN_STAKE_USD, planned_stake))
-                # If balance is tight, allow smaller stake down to $0.25.
+                # If balance is tight, allow smaller stake down to $1.00 minimum.
                 if available_usd is not None and spend_cap < A_MIN_STAKE_USD:
                     planned_stake = spend_cap
-                if planned_stake < 0.25:
-                    debug["skip_balance"] = f"available balance too low (${available_usd:.2f})" if available_usd is not None else "stake below minimum"
+                if planned_stake < 1.00:
+                    debug["skip_balance"] = f"available balance too low for A min ${A_MIN_STAKE_USD:.2f} (${available_usd:.2f})" if available_usd is not None else "stake below minimum"
                     return False
                 sized = size_for_fixed_stake(paid, theta, planned_stake)
                 if not sized:
