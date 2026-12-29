@@ -532,6 +532,9 @@ def _compute_snapshot():
                 "sweep_min_true_prob": bot.SWEEP_MIN_TRUE_PROB,
                 "sweep_max_price": bot.SWEEP_MAX_PRICE,
                 "sweep_remaining_s": [bot.SWEEP_MIN_REMAINING_S, bot.SWEEP_MAX_REMAINING_S],
+                "learning_probe_enabled": bot.LEARNING_PROBE_ENABLED,
+                "learning_probe_live": bot.LEARNING_PROBE_LIVE,
+                "learning_probe_max_stake_usd": bot.LEARNING_PROBE_MAX_STAKE_USD,
             }}
     try:
         data["live"] = live_snapshot()

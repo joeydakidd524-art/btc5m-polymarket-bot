@@ -605,6 +605,7 @@ function render(d){
     ["Polymarket API key", s.api_key_configured ? "Configured (hidden)" : "Not configured (paper only)"],
     ["Live trading", s.live_trading_enabled ? (s.micro_live_confirmed ? "ENABLED (real orders)" : "Flag on but not confirmed") : "Off (paper only)"],
     ["Loose-change sweep", s.sweep_enabled ? `ON (max $${Number(s.sweep_max_stake_usd||0).toFixed(2)}, p>=${((s.sweep_min_true_prob||0)*100).toFixed(1)}%, <=${s.sweep_max_price||"?"}¢, ${Array.isArray(s.sweep_remaining_s)?s.sweep_remaining_s[1]+"-"+s.sweep_remaining_s[0]+"s":""})` : "Off"],
+    ["Learning probe", s.learning_probe_enabled ? `ON (tiny stake $${Number(s.learning_probe_max_stake_usd||0).toFixed(2)} per window when A skips${s.learning_probe_live?" · live":" · paper-only"})` : "Off"],
   ];
   $("settingsTable").querySelector("tbody").innerHTML =
     rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join("");

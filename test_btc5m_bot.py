@@ -266,12 +266,13 @@ class TestStrategyAOnly(unittest.TestCase):
             ticks[t] = 100.0 if t < start else 100.0 + (end_val - 100.0) * ((t - start) / 299.0)
         return [{"timestamp": t, "close": f"{ticks[t]:.6f}"} for t in sorted(ticks)]
 
-    def test_only_a_projection_emitted(self):
+    def test_only_a_family_strategies_emitted(self):
         start = 1_700_000_100 - (1_700_000_100 % 300)
         candles = self._flat_candles(start)
         signals, debug = b.evaluate_window(start, self._market(), 0.65, 0.70,
                                             candles, start + 270)
-        self.assertTrue(all(s["strategy"] == "A_projection" for s in signals))
+        allowed = {"A_projection", "A_sweep_high_certainty", "A_learning_probe"}
+        self.assertTrue(all(s["strategy"] in allowed for s in signals))
         self.assertNotIn("vol_gate_ok", debug)
 
     def test_removed_strategies_not_emitted(self):

@@ -85,6 +85,13 @@ SWEEP_MIN_REMAINING_S = int(os.environ.get("SWEEP_MIN_REMAINING_S", "10"))
 SWEEP_MAX_REMAINING_S = int(os.environ.get("SWEEP_MAX_REMAINING_S", "90"))
 SWEEP_BUFFER_SIGMA = float(os.environ.get("SWEEP_BUFFER_SIGMA", "2.0"))
 SWEEP_BUFFER_USD = float(os.environ.get("SWEEP_BUFFER_USD", "12.0"))
+
+# Learning probe: when A confidence gate blocks, take a tiny model-direction
+# trade so the bot keeps collecting outcome data. Paper-first by default.
+LEARNING_PROBE_ENABLED = os.environ.get("LEARNING_PROBE_ENABLED", "1") == "1"
+LEARNING_PROBE_LIVE = os.environ.get("LEARNING_PROBE_LIVE", "0") == "1"
+LEARNING_PROBE_MAX_STAKE_USD = float(os.environ.get("LEARNING_PROBE_MAX_STAKE_USD", "0.50"))
+LEARNING_PROBE_MIN_PROB = float(os.environ.get("LEARNING_PROBE_MIN_PROB", "0.55"))
 # Full-window trading: no fixed "35s only" lock. The bot may evaluate the whole
 # 5-minute chart and take a paper trade any time confidence (backed by historical
 # self-learning data) clears the bar for the remaining time. Early = needs more
@@ -613,7 +620,11 @@ def send_order(order, client=None, log_path=None):
     a limit IOC via the official SDK. Agents must never run the live path;
     tests pass a fake client and never set the env flag.
     """
-    record = {**order, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    client_order_id = order.get("client_order_id") or (
+        f"btc5m-{order.get('marketSlug','')}-{order.get('side','')}-{order.get('window_start','')}-{order.get('strategy','A')}"
+    ).replace(" ", "")[:120]
+    record = {**order, "client_order_id": client_order_id,
+              "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "dry": True}
     if os.environ.get("POLYMARKET_LIVE_TRADING") != "1":
         record["would_send"] = {
@@ -626,9 +637,10 @@ def send_order(order, client=None, log_path=None):
             "quantity": order["contracts"],
             "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
             "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+            "clientOrderId": client_order_id,
         }
         _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
-        return {"id": "DRY-<not-sent>", "dry": True}
+        return {"id": "DRY-<not-sent>", "dry": True, "client_order_id": client_order_id}
     # Live branch: operator-run only. Keys read from env, never printed/logged.
     ok, reason = _micro_live_guard(order)
     if not ok:
@@ -649,6 +661,7 @@ def send_order(order, client=None, log_path=None):
         "quantity": order["contracts"],
         "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
         "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+        "clientOrderId": client_order_id,
     }
     t0 = time.time()
     client.orders.preview({"request": sdk_order})  # preview before create
@@ -1004,6 +1017,57 @@ def market_risk_context(candles, now=None, whale_flow=None, depth=None):
             "risk_level": level, "risk_points": risk_points, "reasons": reasons}
 
 
+def learning_probe_signal(debug, market):
+    """Tiny model-direction probe when A doesn't qualify. For learning/data."""
+    if not LEARNING_PROBE_ENABLED:
+        return None
+    if os.environ.get("POLYMARKET_LIVE_TRADING") == "1" and not LEARNING_PROBE_LIVE:
+        return None
+    rem = debug.get("remaining_s")
+    fair_up = debug.get("fair_up")
+    ask_yes = debug.get("ask_yes")
+    bid_yes = debug.get("bid_yes")
+    if rem is None or rem < 20 or rem > 280:
+        return None
+    if fair_up is None:
+        return None
+    if ask_yes is None and bid_yes is None:
+        return None
+    # Follow model direction only.
+    if fair_up >= 0.5:
+        side, true_prob, paid = "YES", fair_up, ask_yes
+    else:
+        side, true_prob, paid = "NO", 1.0 - fair_up, (1.0 - bid_yes) if bid_yes is not None else None
+    if paid is None or true_prob < LEARNING_PROBE_MIN_PROB:
+        return None
+    if paid <= 0 or paid >= 1:
+        return None
+    theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
+    sized = size_for_fixed_stake(paid, theta, LEARNING_PROBE_MAX_STAKE_USD)
+    if not sized:
+        return None
+    contracts, gross_stake, net_profit_pc = sized
+    return {
+        "strategy": "A_learning_probe",
+        "side": side,
+        "paid_price": paid,
+        "fair_prob": true_prob,
+        "edge": round(true_prob - paid, 6),
+        "contracts": contracts,
+        "gross_stake": gross_stake,
+        "theta_gross": theta,
+        "target_profit_usd": None,
+        "net_profit_per_contract": round(net_profit_pc, 6),
+        "confidence": debug.get("confidence"),
+        "confidence_required": debug.get("confidence_required"),
+        "horizon": horizon_bucket(rem),
+        "remaining_s": rem,
+        "market_risk": debug.get("market_risk"),
+        "forced_learning_trade": True,
+        "learning_probe": True,
+    }
+
+
 def sweep_signals(debug, market, learned=None):
     """High-certainty 'loose change' sweep (separate from Strategy A $1-target).
     Only fires when model probability is very high near expiry and price still
@@ -1267,6 +1331,14 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                       "regime": regime})
     try:
         signals.extend(sweep_signals(debug, market, learned))
+    except Exception:
+        pass
+    try:
+        has_a = any(x.get("strategy") == "A_projection" for x in signals)
+        if not has_a:
+            probe = learning_probe_signal(debug, market)
+            if probe:
+                signals.append(probe)
     except Exception:
         pass
     return signals, debug
@@ -2055,7 +2127,9 @@ def run_loop(max_windows=None):
                         a_trades[market["slug"]] = trade
                     send_order({"marketSlug": market["slug"], "side": sig["side"],
                                 "paid_price": sig["paid_price"],
-                                "contracts": sig["contracts"]})
+                                "contracts": sig["contracts"],
+                                "strategy": sig.get("strategy"),
+                                "window_start": start})
                     print(f"PAPER {sig['strategy']} {sig['side']} "
                           f"paid={sig['paid_price']:.2f} fair={sig['fair_prob']:.2f} "
                           f"contracts={sig['contracts']:.2f} stake=${sig['gross_stake']:.2f}", flush=True)
