@@ -1006,8 +1006,8 @@ def send_order(order, client=None, log_path=None):
             bbo_source = "fallback"
         spread = (ask - bid) if (bid is not None and ask is not None) else None
         # Adaptive buffer: cross spread + cushion, larger for sweep/wide spread.
-        buf = 0.02 + ((spread or 0.0) * 0.5) + (0.01 if is_sweep else 0.0)
-        buf = min(0.06, max(0.02, buf))
+        buf = 0.03 + ((spread or 0.0) * 0.6) + (0.01 if is_sweep else 0.0)
+        buf = min(0.08, max(0.03, buf))
         if order["side"] == "YES" and ask is not None:
             side_ask = ask
             limit_paid = min(0.99, max(side_ask + buf, paid), paid + max_slip)
@@ -1105,8 +1105,8 @@ def send_order(order, client=None, log_path=None):
         try:
             bid2, ask2 = fetch_bbo(order["marketSlug"])
             spread2 = (ask2 - bid2) if (bid2 is not None and ask2 is not None) else None
-            retry_buf = 0.03 + ((spread2 or 0.0) * 0.5)
-            retry_buf = min(0.08, max(0.03, retry_buf))
+            retry_buf = 0.04 + ((spread2 or 0.0) * 0.6)
+            retry_buf = min(0.10, max(0.04, retry_buf))
             if order["side"] == "YES" and ask2 is not None:
                 retry_limit = min(0.99, max(ask2 + retry_buf, limit_paid + 0.02), paid + max_slip)
             elif order["side"] == "NO" and bid2 is not None:
