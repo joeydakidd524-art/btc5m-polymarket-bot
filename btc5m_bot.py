@@ -688,6 +688,115 @@ def get_available_balance_usd(client):
     return None
 
 
+def cashout_live_positions(client=None):
+    """Take-profit cashout for filled live positions (best-effort).
+
+    Sells position when current bid is sufficiently above entry.
+    """
+    if os.environ.get("POLYMARKET_LIVE_TRADING") != "1":
+        return {"checked": 0, "cashed_out": 0}
+    now_ts = time.time()
+    last = getattr(cashout_live_positions, "_last", 0.0)
+    if now_ts - last < 20:
+        return {"checked": 0, "cashed_out": 0}
+    cashout_live_positions._last = now_ts
+    positions = load_live_positions()
+    if not positions:
+        return {"checked": 0, "cashed_out": 0}
+    if client is None:
+        try:
+            from polymarket_us import PolymarketUS
+            if not (os.environ.get("POLYMARKET_KEY_ID") and os.environ.get("POLYMARKET_SECRET_KEY")):
+                return {"checked": 0, "cashed_out": 0}
+            client = PolymarketUS(key_id=os.environ["POLYMARKET_KEY_ID"], secret_key=os.environ["POLYMARKET_SECRET_KEY"])
+        except Exception:
+            return {"checked": 0, "cashed_out": 0}
+    take_profit_pct = float(os.environ.get("LIVE_CASHOUT_PROFIT_PCT", "0.25"))  # +25%
+    take_profit_min = float(os.environ.get("LIVE_CASHOUT_MIN_PROFIT_USD", "0.20"))
+    checked = cashed = 0
+    changed = False
+    for p in positions:
+        if p.get("status") != "open":
+            continue
+        checked += 1
+        side = (p.get("side") or "").upper()
+        slug = p.get("marketSlug")
+        qty = float(p.get("quantity") or 0)
+        entry = float(p.get("entry_price") or 0)
+        if not slug or qty <= 0 or entry <= 0:
+            continue
+        try:
+            bid, ask = fetch_bbo(slug)
+        except Exception:
+            continue
+        # Determine current sell price for the held side
+        if side == "YES":
+            sell_price = bid
+            intent = "ORDER_INTENT_SELL_LONG"
+            price_value = bid
+        elif side == "NO":
+            # NO bid = 1 - ask_yes
+            sell_price = (1.0 - ask) if ask is not None else None
+            intent = "ORDER_INTENT_SELL_SHORT"
+            price_value = (1.0 - sell_price) if sell_price is not None else None  # yes price equivalent
+        else:
+            continue
+        if sell_price is None or price_value is None:
+            continue
+        profit_per = sell_price - entry
+        profit_pct = (profit_per / entry) if entry > 0 else 0
+        profit_usd = profit_per * qty
+        if profit_per <= 0:
+            continue
+        if profit_pct < take_profit_pct and profit_usd < take_profit_min:
+            continue
+        # place sell IOC
+        try:
+            sdk_order = {
+                "marketSlug": slug,
+                "intent": intent,
+                "type": "ORDER_TYPE_LIMIT",
+                "price": {"value": f"{float(price_value):.4f}", "currency": "USD"},
+                "quantity": qty,
+                "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+                "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+                "clientOrderId": (f"cashout-{slug}-{side}-{int(time.time())}")[:120],
+            }
+            client.orders.preview({"request": sdk_order})
+            resp = client.orders.create(sdk_order)
+            oid = resp.get("id")
+            state = None
+            try:
+                status = client.get(f"/v1/order/{oid}", authenticated=True)
+                o = (status or {}).get("order") or {}
+                state = o.get("state")
+                if float(o.get("cumQuantity") or 0) > 0:
+                    p["status"] = "cashed_out"
+                    p["cashout_order_id"] = oid
+                    p["cashout_price"] = sell_price
+                    p["cashout_profit_usd"] = round(profit_usd, 4)
+                    p["cashout_ts"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    cashed += 1
+                    changed = True
+            except Exception:
+                pass
+            _append_jsonl(LOG_DIR / "cashouts.jsonl", {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "marketSlug": slug, "side": side, "quantity": qty,
+                "entry_price": entry, "sell_price": sell_price,
+                "profit_usd_est": round(profit_usd, 4), "profit_pct": round(profit_pct, 4),
+                "order_id": oid, "state": state, "dry": False,
+            })
+        except Exception as e:
+            _append_jsonl(LOG_DIR / "cashouts.jsonl", {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "marketSlug": slug, "side": side, "error": type(e).__name__,
+            })
+    if changed:
+        update_live_positions(positions)
+    return {"checked": checked, "cashed_out": cashed}
+
+
 def load_execution_learning():
     """Load execution self-learning recommendations (best-effort)."""
     try:
@@ -698,6 +807,20 @@ def load_execution_learning():
         return ex
     except Exception:
         return None
+
+
+def load_live_positions():
+    return _load_jsonl(LOG_DIR / "live_positions.jsonl")
+
+
+def save_live_position(pos):
+    _append_jsonl(LOG_DIR / "live_positions.jsonl", pos)
+
+
+def update_live_positions(positions):
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    path = LOG_DIR / "live_positions.jsonl"
+    path.write_text("".join(json.dumps(p, ensure_ascii=False) + "\n" for p in positions))
 
 
 def _extract_usd_balance(v):
@@ -939,6 +1062,26 @@ def send_order(order, client=None, log_path=None):
                     out["fill_note"] = "filled"
                 elif not o:
                     out["status_check_error"] = "not_found_after_retries"
+                # record filled buy for auto-cashout
+                if out.get("fill_note") == "filled":
+                    try:
+                        entry = float(o.get("avgPx", {}).get("value") or order.get("paid_price") or 0)
+                        qty = float(o.get("cumQuantity") or out.get("quantity_sent") or 0)
+                        if qty > 0 and entry > 0:
+                            pos = {
+                                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                "order_id": oid,
+                                "marketSlug": order.get("marketSlug"),
+                                "side": order.get("side"),
+                                "entry_price": entry,
+                                "quantity": qty,
+                                "status": "open",
+                            }
+                            existing = load_live_positions()
+                            if not any(x.get("order_id") == oid for x in existing):
+                                save_live_position(pos)
+                    except Exception:
+                        pass
         except Exception as e:
             out["status_check_error"] = type(e).__name__
         return resp, out
@@ -2925,6 +3068,12 @@ def run_loop(max_windows=None):
             if max_windows and windows_done > max_windows:
                 return
         try:
+            # Auto cashout: take profit on open live positions.
+            try:
+                if os.environ.get("POLYMARKET_LIVE_TRADING") == "1":
+                    cashout_live_positions()
+            except Exception:
+                pass
             market = timed_call("fetch_market", fetch_market, start)
             if market and market.get("status") == "MARKET_STATUS_OPEN":
                 now = int(time.time())
