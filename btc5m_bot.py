@@ -662,6 +662,18 @@ def get_available_balance_usd(client):
     return None
 
 
+def load_execution_learning():
+    """Load execution self-learning recommendations (best-effort)."""
+    try:
+        d = json.loads(LEARNED_PATH.read_text())
+        ex = d.get("execution_learning") or {}
+        if int(ex.get("samples") or 0) <= 0:
+            return None
+        return ex
+    except Exception:
+        return None
+
+
 def _extract_usd_balance(v):
     """Extract a USD balance number from common API/SDK response shapes."""
     if v is None:
@@ -813,9 +825,21 @@ def send_order(order, client=None, log_path=None):
 
     # Best-line execution: fetch fresh BBO, cross the ask for IOC fill,
     # but cap overpayment. Sweep gets slightly more room (high certainty).
+    # Self-learning: adapt slippage/retry from real Polymarket order outcomes.
     is_sweep = (order.get("strategy") == "A_sweep_high_certainty") or bool(order.get("sweep"))
-    base_slip = float(os.environ.get("POLYMARKET_LIVE_SLIPPAGE", "0.03"))
-    max_slip = float(os.environ.get("POLYMARKET_LIVE_MAX_SLIPPAGE", "0.10" if is_sweep else "0.08"))
+    ex_learn = load_execution_learning()
+    rec = (ex_learn or {}).get("recommended") or {}
+    default_slip = float(rec.get("slippage", 0.03))
+    default_max = float(rec.get("max_slippage_sweep" if is_sweep else "max_slippage_a", 0.10 if is_sweep else 0.08))
+    base_slip = float(os.environ.get("POLYMARKET_LIVE_SLIPPAGE", str(default_slip)))
+    max_slip = float(os.environ.get("POLYMARKET_LIVE_MAX_SLIPPAGE", str(default_max)))
+    if ex_learn:
+        record["execution_learning"] = {
+            "samples": ex_learn.get("samples"),
+            "fill_rate": ex_learn.get("fill_rate"),
+            "expire_unfilled_rate": ex_learn.get("expire_unfilled_rate"),
+            "recommended": rec,
+        }
     paid = float(order["paid_price"])
     limit_paid = min(0.99, max(0.01, paid + base_slip))
     bbo_source = None
@@ -2038,7 +2062,124 @@ def horizon_bucket(remaining_s):
     return "final_minute"          # last 45s
 
 
-def compute_learned(profiles, verdicts=None, resolutions=None, paper_trades=None):
+def compute_execution_learning(orders):
+    """Learn from real Polymarket order outcomes to improve fill/acceptance.
+
+    Uses only real submitted live orders (dry==False with order_id). This lets
+    the bot self-correct execution (slippage/buffer/retry) over time.
+    """
+    orders = orders or []
+    attempts = []
+    for o in orders:
+        if not isinstance(o, dict):
+            continue
+        if o.get("dry") is not False:
+            continue
+        if not o.get("order_id"):
+            continue
+        attempts.append(o)
+        # include retry as separate attempt if present
+        r = o.get("retry")
+        if isinstance(r, dict) and r.get("order_id"):
+            rr = {**r, "strategy": o.get("strategy"), "marketSlug": o.get("marketSlug"),
+                  "side": o.get("side"), "paid_price": o.get("limit_paid_with_slippage") or o.get("paid_price")}
+            attempts.append(rr)
+
+    n = len(attempts)
+    filled = [a for a in attempts if a.get("fill_note") == "filled" or float(a.get("cum_quantity") or 0) > 0]
+    expired = [a for a in attempts if a.get("fill_note") == "expired_unfilled_ioc" or (str(a.get("order_state","")) == "ORDER_STATE_EXPIRED" and float(a.get("cum_quantity") or 0) == 0)]
+    accepted = [a for a in attempts if a.get("order_id") and not a.get("blocked")]
+    fill_rate = (len(filled) / n) if n else None
+    accept_rate = (len(accepted) / n) if n else None
+    # only compute expire rate from orders whose outcome is known
+    known = [a for a in attempts if (a.get("fill_note") in ("filled","expired_unfilled_ioc") or a.get("order_state"))]
+    expire_rate = (len(expired) / len(known)) if known else None
+
+    # Learn slippage margin that worked.
+    filled_margins = []
+    missed_margins = []
+    for a in attempts:
+        paid = a.get("paid_price")
+        lim = a.get("limit_paid_with_slippage") or a.get("retry_limit_paid")
+        if paid is None or lim is None:
+            continue
+        try:
+            margin = float(lim) - float(paid)
+        except Exception:
+            continue
+        if a in filled or a.get("fill_note") == "filled" or float(a.get("cum_quantity") or 0) > 0:
+            filled_margins.append(margin)
+        elif a.get("fill_note") == "expired_unfilled_ioc":
+            missed_margins.append(margin)
+
+    avg_filled_margin = sum(filled_margins)/len(filled_margins) if filled_margins else None
+    avg_missed_margin = sum(missed_margins)/len(missed_margins) if missed_margins else None
+
+    # Recommend execution params (bounded, conservative).
+    rec_slip = 0.03
+    rec_max_a = 0.08
+    rec_max_sweep = 0.10
+    rec_retry = True
+    if n >= 3 and expire_rate is not None:
+        if expire_rate >= 0.60:
+            rec_slip = 0.04
+            rec_max_a = 0.10
+            rec_max_sweep = 0.12
+        elif expire_rate <= 0.20:
+            rec_slip = 0.02
+            rec_max_a = 0.06
+            rec_max_sweep = 0.08
+        # if we have margin data, learn from it
+        if avg_missed_margin is not None:
+            # push above missed margins (capped)
+            rec_slip = max(rec_slip, min(0.06, avg_missed_margin + 0.01))
+            rec_max_a = max(rec_max_a, min(0.15, avg_missed_margin + 0.03))
+            rec_max_sweep = max(rec_max_sweep, min(0.20, avg_missed_margin + 0.04))
+        if avg_missed_margin is not None and avg_filled_margin is not None:
+            if avg_missed_margin <= avg_filled_margin + 0.005:
+                rec_slip = min(0.06, rec_slip + 0.01)
+                rec_max_a = min(0.15, rec_max_a + 0.01)
+                rec_max_sweep = min(0.20, rec_max_sweep + 0.01)
+    # hard bounds
+    rec_slip = round(clamp(rec_slip, 0.01, 0.06), 4)
+    rec_max_a = round(clamp(rec_max_a, 0.03, 0.15), 4)
+    rec_max_sweep = round(clamp(rec_max_sweep, 0.05, 0.20), 4)
+
+    by_strategy = {}
+    for a in attempts:
+        s = a.get("strategy") or "unknown"
+        d = by_strategy.setdefault(s, {"n": 0, "filled": 0, "expired_unfilled": 0})
+        d["n"] += 1
+        if a.get("fill_note") == "filled" or float(a.get("cum_quantity") or 0) > 0:
+            d["filled"] += 1
+        if a.get("fill_note") == "expired_unfilled_ioc":
+            d["expired_unfilled"] += 1
+    for s, d in by_strategy.items():
+        d["fill_rate"] = round(d["filled"]/d["n"], 4) if d["n"] else None
+
+    return {
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "samples": n,
+        "accepted": len(accepted),
+        "filled": len(filled),
+        "expired_unfilled": len(expired),
+        "fill_rate": round(fill_rate, 4) if fill_rate is not None else None,
+        "accept_rate": round(accept_rate, 4) if accept_rate is not None else None,
+        "expire_unfilled_rate": round(expire_rate, 4) if expire_rate is not None else None,
+        "avg_filled_margin": round(avg_filled_margin, 4) if avg_filled_margin is not None else None,
+        "avg_missed_margin": round(avg_missed_margin, 4) if avg_missed_margin is not None else None,
+        "by_strategy": by_strategy,
+        "recommended": {
+            "slippage": rec_slip,
+            "max_slippage_a": rec_max_a,
+            "max_slippage_sweep": rec_max_sweep,
+            "retry_unfilled": rec_retry,
+        },
+        "note": "Self-learning from real Polymarket order outcomes (accepted/filled/expired).",
+    }
+
+
+def compute_learned(profiles, verdicts=None, resolutions=None, paper_trades=None, orders=None):
     """Slow corrections from the profile record. Pure; unit-tested.
 
     Sigma: EMA (alpha=0.05/window) of |lock error|/sigma — the realised
@@ -2237,6 +2378,8 @@ def compute_learned(profiles, verdicts=None, resolutions=None, paper_trades=None
     if calibration["verdict_brier"] is not None and calibration["verdict_brier"] > 0.20:
         health_issues.append(f"brier_high({calibration['verdict_brier']})")
 
+    execution_learning = compute_execution_learning(orders or [])
+
     return {
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "profiles_windows": len(profiles or []),
@@ -2251,6 +2394,7 @@ def compute_learned(profiles, verdicts=None, resolutions=None, paper_trades=None
         "trade_stats": trade_stats,
         "loss_patterns": loss_patterns,
         "calibration": calibration,
+        "execution_learning": execution_learning,
         "self_learning_health": {
             "healthy": len(health_issues) == 0,
             "issues": health_issues,
@@ -2258,6 +2402,7 @@ def compute_learned(profiles, verdicts=None, resolutions=None, paper_trades=None
             "fair_bucket_ready": has_buckets,
             "horizon_ready": has_horizons,
             "trade_outcomes_ready": has_trade_outcomes,
+            "execution_learning_ready": int(execution_learning.get("samples") or 0) >= 3,
             "automated": True,
             "update_trigger": "on_every_window_resolution + startup_recompute",
         },
@@ -2453,6 +2598,54 @@ def save_learned_state(state):
     tmp.replace(LOG_DIR / "learned.json")
 
 
+def backfill_order_statuses(orders, limit=10):
+    """Best-effort backfill of missing live order statuses from Polymarket.
+    Keeps execution learning accurate/automated. Never raises."""
+    missing = [o for o in orders if o.get("dry") is False and o.get("order_id") and not o.get("order_state")]
+    if not missing:
+        return orders, 0
+    try:
+        from polymarket_us import PolymarketUS
+        if not (os.environ.get("POLYMARKET_KEY_ID") and os.environ.get("POLYMARKET_SECRET_KEY")):
+            return orders, 0
+        c = PolymarketUS(key_id=os.environ["POLYMARKET_KEY_ID"], secret_key=os.environ["POLYMARKET_SECRET_KEY"])
+    except Exception:
+        return orders, 0
+    changed = 0
+    for o in missing[-limit:]:
+        try:
+            r = c.get(f"/v1/order/{o['order_id']}", authenticated=True)
+            od = (r or {}).get("order") or {}
+            o["order_state"] = od.get("state")
+            o["cum_quantity"] = od.get("cumQuantity")
+            o["avg_px"] = ((od.get("avgPx") or {}).get("value"))
+            if str(od.get("state","")).upper() == "ORDER_STATE_EXPIRED" and float(od.get("cumQuantity") or 0) == 0:
+                o["fill_note"] = "expired_unfilled_ioc"
+            elif float(od.get("cumQuantity") or 0) > 0:
+                o["fill_note"] = "filled"
+            changed += 1
+        except Exception:
+            pass
+    if changed:
+        try:
+            # rewrite orders log with backfilled statuses
+            path = LOG_DIR / "orders.jsonl"
+            by_id = {o.get("order_id"): o for o in orders if o.get("order_id")}
+            out = []
+            for line in path.read_text().splitlines():
+                if not line.strip():
+                    continue
+                d = json.loads(line)
+                oid = d.get("order_id")
+                if oid and oid in by_id:
+                    d.update({k:v for k,v in by_id[oid].items() if k in ("order_state","cum_quantity","avg_px","fill_note")})
+                out.append(json.dumps(d, ensure_ascii=False))
+            path.write_text("\n".join(out) + "\n")
+        except Exception:
+            pass
+    return orders, changed
+
+
 def refresh_learned_state(save=True):
     """Recompute learned state from the full historical log record.
 
@@ -2464,8 +2657,10 @@ def refresh_learned_state(save=True):
     resolutions = {r["market_slug"]: (r["priceToBeat"], r["settlementPrice"])
                    for r in _load_jsonl(LOG_DIR / "resolutions.jsonl")}
     paper_trades = _load_jsonl(LOG_DIR / "paper_trades.jsonl")
+    orders = _load_jsonl(LOG_DIR / "orders.jsonl")
+    orders, _ = backfill_order_statuses(orders)
     state = compute_learned(profiles, verdicts=verdicts, resolutions=resolutions,
-                            paper_trades=paper_trades)
+                            paper_trades=paper_trades, orders=orders)
     if save:
         try:
             save_learned_state(state)
@@ -2753,6 +2948,12 @@ def run_loop(max_windows=None):
                     print(f"{live_tag} {sig['strategy']} {sig['side']} "
                           f"paid={sig['paid_price']:.2f} fair={sig['fair_prob']:.2f} "
                           f"contracts={sig['contracts']:.2f} stake=${sig['gross_stake']:.2f}{suffix}", flush=True)
+                    # Self-correct execution learning from real order outcomes.
+                    if live and not dry:
+                        try:
+                            learned = refresh_learned_state(save=True)
+                        except Exception:
+                            pass
                 # Record verdict: when a confident A trade exists, or at window close.
                 rem = debug.get("remaining_s", 999)
                 if market["slug"] not in verdicts_done and debug.get("priceToBeat") is not None:
