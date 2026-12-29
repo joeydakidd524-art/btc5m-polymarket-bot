@@ -2333,7 +2333,7 @@ def risk_metrics():
         max_dd_pct = max(max_dd_pct, (dd / peak * 100) if peak > 0 else 0.0)
         day = _trade_day_et(t.get("ts"))
         daily_pnl[day] = round(daily_pnl.get(day, 0.0) + pnl, 4)
-    today = _trade_day_et(datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"))
+    today = _trade_day_et(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     today_pnl = daily_pnl.get(today, 0.0)
     return {
         "bankroll_usd": PAPER_BANKROLL_USD,
