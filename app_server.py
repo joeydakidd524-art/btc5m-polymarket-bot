@@ -508,6 +508,9 @@ def _compute_snapshot():
             "settings": {
                 "target_profit_usd": bot.TARGET_PROFIT,
                 "max_stake_per_window_usd": bot.MAX_STAKE_PER_WINDOW,
+                "a_stake_mode": "dynamic_confidence_edge",
+                "a_min_stake_usd": getattr(bot, "A_MIN_STAKE_USD", 1.0),
+                "a_max_stake_usd": getattr(bot, "A_MAX_STAKE_USD", bot.MAX_STAKE_PER_WINDOW),
                 "min_edge": bot.MIN_EDGE,
                 "trade_remaining_s": [bot.TRADE_REMAINING_MIN,
                                       bot.TRADE_REMAINING_MAX],
