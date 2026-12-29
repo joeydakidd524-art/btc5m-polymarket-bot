@@ -873,16 +873,20 @@ def send_order(order, client=None, log_path=None):
         if (bid is None and ask is None):
             bid, ask = get_bid_ask({"slug": order["marketSlug"], "bestBidQuote": None, "bestAskQuote": None})
             bbo_source = "fallback"
+        spread = (ask - bid) if (bid is not None and ask is not None) else None
+        # Adaptive buffer: cross spread + cushion, larger for sweep/wide spread.
+        buf = 0.02 + ((spread or 0.0) * 0.5) + (0.01 if is_sweep else 0.0)
+        buf = min(0.06, max(0.02, buf))
         if order["side"] == "YES" and ask is not None:
             side_ask = ask
-            # Cross ask for IOC fill at best available line; add 2c buffer.
-            limit_paid = min(0.99, max(side_ask + 0.02, paid), paid + max_slip)
+            limit_paid = min(0.99, max(side_ask + buf, paid), paid + max_slip)
             record["side_ask"] = side_ask
         elif order["side"] == "NO" and bid is not None:
             side_ask = 1.0 - bid  # cost to buy NO
-            limit_paid = min(0.99, max(side_ask + 0.02, paid), paid + max_slip)
+            limit_paid = min(0.99, max(side_ask + buf, paid), paid + max_slip)
             record["side_ask"] = side_ask
-        record["fresh_bbo"] = {"bid_yes": bid, "ask_yes": ask, "source": bbo_source}
+        record["fresh_bbo"] = {"bid_yes": bid, "ask_yes": ask, "spread": spread, "source": bbo_source}
+        record["exec_buffer"] = round(buf, 4)
     except Exception as e:
         record["bbo_lookup_error"] = type(e).__name__
     # Final safety: keep limit sane
@@ -947,13 +951,16 @@ def send_order(order, client=None, log_path=None):
     if record.get("fill_note") == "expired_unfilled_ioc":
         try:
             bid2, ask2 = fetch_bbo(order["marketSlug"])
+            spread2 = (ask2 - bid2) if (bid2 is not None and ask2 is not None) else None
+            retry_buf = 0.03 + ((spread2 or 0.0) * 0.5)
+            retry_buf = min(0.08, max(0.03, retry_buf))
             if order["side"] == "YES" and ask2 is not None:
-                retry_limit = min(0.99, max(ask2 + 0.02, limit_paid + 0.01), paid + max_slip)
+                retry_limit = min(0.99, max(ask2 + retry_buf, limit_paid + 0.02), paid + max_slip)
             elif order["side"] == "NO" and bid2 is not None:
                 side_ask2 = 1.0 - bid2
-                retry_limit = min(0.99, max(side_ask2 + 0.02, limit_paid + 0.01), paid + max_slip)
+                retry_limit = min(0.99, max(side_ask2 + retry_buf, limit_paid + 0.02), paid + max_slip)
             else:
-                retry_limit = min(0.99, limit_paid + 0.01, paid + max_slip)
+                retry_limit = min(0.99, limit_paid + 0.02, paid + max_slip)
             retry_limit = round(retry_limit, 4)
             if retry_limit > limit_paid:
                 resp2, out2 = _place_once(retry_limit, (client_order_id + "-r2")[:120])
