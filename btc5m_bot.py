@@ -1526,8 +1526,8 @@ def learning_probe_signal(debug, market):
 
     # Decision window: no fixed entry time. Wait for peak confidence seen in-window,
     # then enter once confidence dips from peak (or very late safety).
-    # Safer active mode: allow one small probe per 5-min window (earlier window).
-    if rem > 180:
+    # Safer active mode: one small probe per window, but avoid early/weak entries.
+    if rem > 120:
         return None
     if rem < 8:
         return None
@@ -1559,6 +1559,16 @@ def learning_probe_signal(debug, market):
         return None
     if paid <= 0 or paid >= 1:
         return None
+    # Avoid weak/negative-edge probes (caused avoidable same-window losses).
+    edge = true_prob - paid
+    min_edge = 0.0
+    if conf < 0.65:
+        min_edge = 0.02
+    if edge < min_edge:
+        return None
+    # Avoid expensive probes unless confidence is strong.
+    if paid >= 0.80 and conf < 0.75:
+        return None
     theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
     sized = size_for_fixed_stake(paid, theta, LEARNING_PROBE_MAX_STAKE_USD)
     if not sized:
@@ -1569,7 +1579,7 @@ def learning_probe_signal(debug, market):
         "side": side,
         "paid_price": paid,
         "fair_prob": true_prob,
-        "edge": round(true_prob - paid, 6),
+        "edge": round(edge, 6),
         "contracts": contracts,
         "gross_stake": gross_stake,
         "theta_gross": theta,
@@ -1978,6 +1988,20 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                             local_req = max(local_req, req + 0.12)
                         elif paid > 0.60:
                             local_req = max(local_req, req + 0.06)
+                    if horizon_bucket(remaining) == "early_mid":
+                        # Early-mid reversals are common; avoid expensive directional bets without strong tape.
+                        if side == "NO":
+                            if tap > 0.30:
+                                debug[f"skip_{side}"] = f"early-mid DOWN blocked: time above PTB not low enough ({tap*100:.0f}% > 30%)"
+                                continue
+                            if paid > 0.75:
+                                local_req = max(local_req, req + 0.10)
+                        else:  # YES
+                            if tap < 0.70:
+                                debug[f"skip_{side}"] = f"early-mid UP blocked: time above PTB not high enough ({tap*100:.0f}% < 70%)"
+                                continue
+                            if paid > 0.75:
+                                local_req = max(local_req, req + 0.10)
             if conf < local_req:
                 debug[f"skip_{side}"] = (
                     f"confidence {conf:.2f} < required {local_req:.2f} "
@@ -3139,6 +3163,9 @@ def run_loop(max_windows=None):
                 for sig in signals:
                     key = (sig["strategy"], market["slug"])
                     if key in seen:
+                        continue
+                    # One trade max per window to avoid same-window double-down losses.
+                    if any(k[1] == market["slug"] for k in seen):
                         continue
                     seen.add(key)
                     trade = {**sig, "market_slug": market["slug"],
