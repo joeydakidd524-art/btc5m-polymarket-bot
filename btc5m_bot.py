@@ -3164,9 +3164,15 @@ def run_loop(max_windows=None):
                     key = (sig["strategy"], market["slug"])
                     if key in seen:
                         continue
-                    # One trade max per window to avoid same-window double-down losses.
+                    # Avoid same-window double-down losses, but allow a last-minute
+                    # high-certainty sweep to take profit when it appears.
                     if any(k[1] == market["slug"] for k in seen):
-                        continue
+                        if sig.get("strategy") != "A_sweep_high_certainty":
+                            continue
+                        # Don't stack another same-side trade in the same window.
+                        prior = a_trades.get(market["slug"])
+                        if prior and (prior.get("side") or "").upper() == (sig.get("side") or "").upper():
+                            continue
                     seen.add(key)
                     trade = {**sig, "market_slug": market["slug"],
                              "window_start": start,
