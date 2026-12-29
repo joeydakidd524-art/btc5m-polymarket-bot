@@ -2089,6 +2089,65 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 signals.append(probe)
     except Exception:
         pass
+    # Forced mode: always take the bot's best-confidence side once per window.
+    try:
+        if not signals and os.environ.get("FORCE_TRADE_EVERY_WINDOW", "0") == "1":
+            fair_up = debug.get("fair_up")
+            ask_yes = debug.get("ask_yes")
+            bid_yes = debug.get("bid_yes")
+            remaining = debug.get("remaining_s")
+            conf = debug.get("confidence")
+            req = debug.get("confidence_required")
+            if fair_up is not None and remaining is not None and (ask_yes is not None or bid_yes is not None):
+                side = "YES" if float(fair_up) >= 0.5 else "NO"
+                if side == "YES":
+                    paid = ask_yes
+                    true_prob = float(fair_up)
+                else:
+                    paid = (1.0 - bid_yes) if bid_yes is not None else None
+                    true_prob = 1.0 - float(fair_up)
+                # fallback to other side if price missing
+                if paid is None:
+                    side = "NO" if side == "YES" else "YES"
+                    if side == "YES":
+                        paid = ask_yes
+                        true_prob = float(fair_up)
+                    else:
+                        paid = (1.0 - bid_yes) if bid_yes is not None else None
+                        true_prob = 1.0 - float(fair_up)
+                if paid is not None and 0.01 <= float(paid) <= 0.99:
+                    theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
+                    spend_cap = MAX_STAKE_PER_WINDOW
+                    if available_usd is not None:
+                        spend_cap = min(spend_cap, max(0.0, float(available_usd) - 0.05))
+                    planned_stake = max(A_MIN_STAKE_USD, min(spend_cap, 1.00))
+                    if planned_stake >= 0.25:
+                        sized = size_for_fixed_stake(float(paid), theta, planned_stake)
+                        if sized:
+                            contracts, stake, net_profit_pc = sized
+                            signals.append({
+                                "strategy": "A_projection",
+                                "side": side,
+                                "paid_price": float(paid),
+                                "fair_prob": true_prob,
+                                "edge": round(true_prob - float(paid), 6),
+                                "contracts": contracts,
+                                "gross_stake": stake,
+                                "theta_gross": theta,
+                                "target_profit_usd": None,
+                                "net_profit_per_contract": round(net_profit_pc, 6),
+                                "planned_stake_usd": round(planned_stake, 2),
+                                "confidence": conf,
+                                "confidence_required": req,
+                                "horizon": horizon_bucket(remaining),
+                                "remaining_s": remaining,
+                                "market_risk": debug.get("market_risk"),
+                                "forced_learning_trade": True,
+                                "forced_best_confidence": True,
+                            })
+                            debug["forced_trade"] = {"side": side, "paid": paid, "fair_up": fair_up}
+    except Exception:
+        pass
     return signals, debug
 
 
