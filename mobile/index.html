@@ -172,9 +172,14 @@
 </div>
     </div>
     <div class="swipe-slide">
-<div class="card" aria-label="Whale watch" style="padding:0;border:0;background:transparent">
-  <h2 style="font-size:12px;font-weight:700;color:#dce3f2;margin:0 0 10px">Whale watch — big money movement</h2>
-  <div class="inner">
+<div class="card" aria-label="Whale watch" style="padding:0;border:0;background:transparent" id="whaleCard">
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 10px">
+    <h2 style="font-size:12px;font-weight:700;color:#dce3f2;margin:0">Whale watch — big money movement</h2>
+    <button id="whaleRefreshBtn" type="button" style="background:#1a2233;color:#dce3f2;border:1px solid #2a3550;border-radius:8px;padding:6px 10px;font-size:11px;font-weight:700">↻ Refresh</button>
+  </div>
+  <div id="whalePullHint" style="text-align:center;font-size:11px;color:#8b96ab;padding:6px 0 2px;user-select:none">↓ Pull down to refresh whale data</div>
+  <div id="whaleRefreshStatus" class="note" style="text-align:center;margin:2px 0 6px;min-height:16px"></div>
+  <div class="inner" id="whaleInner">
   <p class="note" id="whaleNote">Watching recent BTC spot trades and order book pressure.</p>
   <p class="note">External context only (Binance spot/futures). It can help explain sharp 5-minute wicks, but it does <b>not</b> change the Polymarket/BRTI trading signal.</p>
   <div class="grid" id="whaleStats">
@@ -1115,9 +1120,49 @@ function initServerSetting(){
     refresh(true);
   };
 }
+async function refreshWhaleWatch(){
+  const st=$("whaleRefreshStatus");
+  const btn=$("whaleRefreshBtn");
+  if(st) st.textContent="Refreshing whale data…";
+  if(btn){ btn.disabled=true; btn.textContent="Refreshing…"; }
+  try{
+    await refresh(true);
+    if(st) st.textContent="Updated " + new Date().toLocaleTimeString();
+  }catch(e){
+    if(st) st.textContent="Refresh failed — will retry automatically";
+  }finally{
+    if(btn){ btn.disabled=false; btn.textContent="↻ Refresh"; }
+  }
+}
+function initWhaleRefresh(){
+  const btn=$("whaleRefreshBtn");
+  const area=$("whaleInner");
+  if(btn) btn.addEventListener("click", refreshWhaleWatch);
+  if(!area) return;
+  let startY=null, pulling=0;
+  area.addEventListener("touchstart", (e)=>{
+    if(area.scrollTop > 0) return;
+    startY = e.touches && e.touches[0] ? e.touches[0].clientY : null;
+    pulling = 0;
+  }, {passive:true});
+  area.addEventListener("touchmove", (e)=>{
+    if(startY==null) return;
+    const y = e.touches && e.touches[0] ? e.touches[0].clientY : startY;
+    pulling = Math.max(0, y-startY);
+    const hint=$("whalePullHint");
+    if(hint) hint.textContent = pulling > 60 ? "↑ Release to refresh whale data" : "↓ Pull down to refresh whale data";
+  }, {passive:true});
+  area.addEventListener("touchend", async ()=>{
+    if(pulling > 60) await refreshWhaleWatch();
+    const hint=$("whalePullHint");
+    if(hint) hint.textContent = "↓ Pull down to refresh whale data";
+    startY=null; pulling=0;
+  }, {passive:true});
+}
 initServerSetting();
 initSwipeDeck();
 initSectionReorder();
+initWhaleRefresh();
 connectStream();
 refresh(false);
 </script>
