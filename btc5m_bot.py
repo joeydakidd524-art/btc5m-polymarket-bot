@@ -2089,7 +2089,7 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 signals.append(probe)
     except Exception:
         pass
-    # Forced mode: always take the bot's best-confidence side once per window.
+    # Forced mode: take best-confidence side once per window, but never stupid trades.
     try:
         if not signals and os.environ.get("FORCE_TRADE_EVERY_WINDOW", "0") == "1":
             fair_up = debug.get("fair_up")
@@ -2099,23 +2099,15 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             conf = debug.get("confidence")
             req = debug.get("confidence_required")
             if fair_up is not None and remaining is not None and (ask_yes is not None or bid_yes is not None):
-                side = "YES" if float(fair_up) >= 0.5 else "NO"
-                if side == "YES":
-                    paid = ask_yes
-                    true_prob = float(fair_up)
-                else:
-                    paid = (1.0 - bid_yes) if bid_yes is not None else None
-                    true_prob = 1.0 - float(fair_up)
-                # fallback to other side if price missing
-                if paid is None:
-                    side = "NO" if side == "YES" else "YES"
-                    if side == "YES":
-                        paid = ask_yes
-                        true_prob = float(fair_up)
-                    else:
-                        paid = (1.0 - bid_yes) if bid_yes is not None else None
-                        true_prob = 1.0 - float(fair_up)
-                if paid is not None and 0.01 <= float(paid) <= 0.99:
+                candidates = []
+                if ask_yes is not None:
+                    candidates.append(("YES", float(fair_up), float(ask_yes)))
+                if bid_yes is not None:
+                    candidates.append(("NO", 1.0 - float(fair_up), 1.0 - float(bid_yes)))
+                # pick best edge, but require minimum sanity
+                candidates = [c for c in candidates if c[1] >= 0.55 and (c[1] - c[2]) >= 0.0 and c[2] <= 0.95]
+                if candidates:
+                    side, true_prob, paid = max(candidates, key=lambda x: (x[1] - x[2], x[1]))
                     theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
                     spend_cap = MAX_STAKE_PER_WINDOW
                     if available_usd is not None:
@@ -2145,7 +2137,10 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                                 "forced_learning_trade": True,
                                 "forced_best_confidence": True,
                             })
-                            debug["forced_trade"] = {"side": side, "paid": paid, "fair_up": fair_up}
+                            debug["forced_trade"] = {"side": side, "paid": paid, "fair_up": fair_up, "edge": round(true_prob - float(paid), 6)}
+    except Exception:
+        pass
+    return signals, debug
     except Exception:
         pass
     return signals, debug
