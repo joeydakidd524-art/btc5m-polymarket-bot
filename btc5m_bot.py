@@ -1144,8 +1144,10 @@ def sweep_signals(debug, market, learned=None):
     tap = debug.get("time_above_ptb_frac")
     ws = debug.get("window_start")
     if ptb is None or fair_up is None or diff is None or cur is None:
+        debug["sweep_skip"] = "missing_data"
         return []
     if debug.get("market_risk") == "high" or debug.get("cascade_risk") == "high":
+        debug["sweep_skip"] = "high_risk"
         return []
     theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
     if ask_yes is not None and bid_yes is not None:
@@ -1190,15 +1192,15 @@ def sweep_signals(debug, market, learned=None):
         if side == "YES":
             if diff < buf or cur < ptb + max(3.0, sigma_v * 0.25):
                 continue
-            if tap is not None and tap < 0.75:
+            if tap is not None and tap < 0.70:
                 continue
         else:
             if diff > -buf or cur > ptb - max(3.0, sigma_v * 0.25):
                 continue
-            if tap is not None and tap > 0.25:
+            if tap is not None and tap > 0.30:
                 continue
         # significant expiring time for 94-97% entries
-        if true_prob < 0.98 and rem > 45:
+        if true_prob < 0.98 and rem > 60:
             continue
         if paid < 0.85:
             continue
@@ -1229,6 +1231,8 @@ def sweep_signals(debug, market, learned=None):
         })
 
     if not candidates:
+        debug["sweep_skip"] = debug.get("sweep_skip") or "no_candidate"
+        debug["sweep_best_seen"] = (st.get("best") or {}).get("fair_prob") if (st:=_SWEEP_PEAK.get(ws)) else None
         return []
     best = max(candidates, key=lambda x: x["_score"])
     # Track best candidate over the window; emit once in decision window (every 5m).
@@ -1248,10 +1252,10 @@ def sweep_signals(debug, market, learned=None):
         return []
     is_98_99 = float(chosen.get("fair_prob") or 0) >= 0.98
     is_94_97 = 0.94 <= float(chosen.get("fair_prob") or 0) < 0.98
-    if rem > 35 and not (is_98_99 and rem <= 60):
+    if rem > 45 and not (is_98_99 and rem <= 60):
         # allow earlier only for true 98/99% lockups
         return []
-    if is_94_97 and rem > 35:
+    if is_94_97 and rem > 45:
         return []
     # for 94-97%, wait for significant expiring time / best seen
     if is_94_97 and rem > 15 and float(chosen.get("fair_prob") or 0) >= float(best.get("fair_prob") or 0) - 0.001:
@@ -1443,9 +1447,11 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                       "horizon": horizon_bucket(remaining),
                       "regime": regime})
     try:
-        signals.extend(sweep_signals(debug, market, learned))
-    except Exception:
-        pass
+        sw = sweep_signals(debug, market, learned)
+        debug["sweep_signals_n"] = len(sw)
+        signals.extend(sw)
+    except Exception as e:
+        debug["sweep_error"] = str(e)
     try:
         has_a = any(x.get("strategy") == "A_projection" for x in signals)
         if not has_a:
