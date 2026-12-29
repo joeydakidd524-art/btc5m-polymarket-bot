@@ -182,8 +182,8 @@
   <div class="inner" id="whaleInner">
   <p class="note" id="whaleNote">Watching recent BTC spot trades and order book pressure.</p>
   <p class="note">External context only (Binance spot/futures). It can help explain sharp 5-minute wicks, but it does <b>not</b> change the Polymarket/BRTI trading signal.</p>
-  <canvas id="whaleFlowChart" height="140" style="width:100%;height:140px;display:block;margin:10px 0 6px;border-radius:10px;background:#0b0f16;border:1px solid #1f2738"></canvas>
-  <p class="note" id="whaleFlowChartNote" style="margin-top:-2px">Live flow chart: green=buy %, red=sell %, white=net flow (scaled).</p>
+  <canvas id="whaleFlowChart" height="180" style="width:100%;height:180px;display:block;margin:10px 0 6px;border-radius:14px;background:#0b0f16;border:1px solid #24304a;box-shadow:0 8px 24px rgba(0,0,0,.25)"></canvas>
+  <p class="note" id="whaleFlowChartNote" style="margin-top:-2px">LIVE 5m flow (updates every second): green=buy pressure, red=sell pressure, blue=net whale flow.</p>
   <div class="grid" id="whaleStats">
     <div class="stat"><div class="k">Buy flow</div><div class="v" id="whaleBuy">—</div></div>
     <div class="stat"><div class="k">Sell flow</div><div class="v" id="whaleSell">—</div></div>
@@ -637,6 +637,7 @@ function renderDataCoverage(d){
 }
 
 const whaleFlowHistory = [];
+let whaleLiveLatest = null;
 function pushWhaleFlowPoint(w){
   if(!w || w.n == null) return;
   const p = {
@@ -645,55 +646,124 @@ function pushWhaleFlowPoint(w){
     net: Number(w.net_usd || 0),
     buyUsd: Number(w.buy_usd || 0),
     sellUsd: Number(w.sell_usd || 0),
+    ratio: Number((w.futures_taker||{}).buy_sell_ratio || 0),
   };
+  whaleLiveLatest = p;
   const last = whaleFlowHistory[whaleFlowHistory.length-1];
-  if(last && Math.abs(last.t - p.t) < 2000 && last.buyPct===p.buyPct && last.net===p.net) return;
-  whaleFlowHistory.push(p);
-  if(whaleFlowHistory.length > 180) whaleFlowHistory.splice(0, whaleFlowHistory.length-180);
+  if(!last || Math.abs(last.t - p.t) > 800 || Math.abs(last.net-p.net)>1 || Math.abs(last.buyPct-p.buyPct)>0.01){
+    whaleFlowHistory.push(p);
+  } else {
+    whaleFlowHistory[whaleFlowHistory.length-1] = p;
+  }
+  if(whaleFlowHistory.length > 300) whaleFlowHistory.splice(0, whaleFlowHistory.length-300);
+}
+function fmtFlowUsd(n){
+  const a=Math.abs(Number(n||0));
+  if(a>=1e6) return (n<0?"-":"") + "$" + (a/1e6).toFixed(2) + "M";
+  if(a>=1e3) return (n<0?"-":"") + "$" + (a/1e3).toFixed(1) + "K";
+  return (n<0?"-":"") + "$" + a.toFixed(0);
 }
 function drawWhaleFlowChart(){
   const c = $("whaleFlowChart"); if(!c) return;
   const ctx = c.getContext("2d");
   const dpr = window.devicePixelRatio || 1;
-  const W = c.clientWidth || 300;
-  const H = c.clientHeight || 140;
+  const W = c.clientWidth || 320;
+  const H = c.clientHeight || 170;
   c.width = Math.floor(W*dpr); c.height = Math.floor(H*dpr);
   ctx.setTransform(dpr,0,0,dpr,0,0);
   ctx.clearRect(0,0,W,H);
-  // bg grid
-  ctx.strokeStyle = "#1a2233"; ctx.lineWidth = 1;
-  for(let i=1;i<4;i++){ const y = (H*i/4); ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
-  ctx.fillStyle = "#8b96ab"; ctx.font = "10px ui-sans-serif,system-ui";
-  ctx.fillText("100%", 4, 10); ctx.fillText("50%", 4, H/2+3); ctx.fillText("0%", 4, H-4);
-  const pts = whaleFlowHistory.slice(-120);
+  // background
+  const bg = ctx.createLinearGradient(0,0,0,H);
+  bg.addColorStop(0,"#101827"); bg.addColorStop(1,"#0b0f16");
+  ctx.fillStyle = bg; ctx.fillRect(0,0,W,H);
+
+  const now = Date.now();
+  const windowMs = 5*60*1000;
+  const pts0 = whaleFlowHistory.filter(p=>now-p.t <= windowMs);
+  const pts = pts0.length ? pts0 : whaleFlowHistory.slice(-120);
   if(pts.length < 2){
-    ctx.fillStyle = "#8b96ab"; ctx.fillText("Collecting live whale flow…", 40, H/2);
+    ctx.fillStyle = "#9aa7bf"; ctx.font = "12px ui-sans-serif,system-ui";
+    ctx.fillText("Live whale feed connecting…", 14, H/2);
+    ctx.fillStyle = "#2ee59d"; ctx.fillText("● LIVE", W-52, 18);
     return;
   }
-  const minT = pts[0].t, maxT = pts[pts.length-1].t || (minT+1);
-  const xFor = (t)=> 28 + (W-34) * ((t-minT)/Math.max(1,(maxT-minT)));
-  const yForPct = (p)=> H-10 - (H-20) * (p/100);
-  // 50% line
-  ctx.strokeStyle = "#2f3b55"; ctx.setLineDash([4,4]);
-  ctx.beginPath(); ctx.moveTo(28, yForPct(50)); ctx.lineTo(W-6, yForPct(50)); ctx.stroke(); ctx.setLineDash([]);
-  // buy% area/line
+  const minT = now-windowMs;
+  const maxT = now;
+  const padL=36,padR=10,padT=16,padB=20;
+  const xFor = (t)=> padL + (W-padL-padR) * ((t-minT)/Math.max(1,(maxT-minT)));
+  const yForPct = (p)=> (H-padB) - (H-padT-padB) * (p/100);
+
+  // subtle baseline only
+  ctx.strokeStyle = "rgba(255,255,255,0.06)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(padL, yForPct(50)); ctx.lineTo(W-padR, yForPct(50)); ctx.stroke();
+
+  // buy area
+  const buyGrad = ctx.createLinearGradient(0,padT,0,H-padB);
+  buyGrad.addColorStop(0,"rgba(46,229,157,0.28)");
+  buyGrad.addColorStop(1,"rgba(46,229,157,0.00)");
   ctx.beginPath();
-  pts.forEach((p,i)=>{ const x=xFor(p.t), y=yForPct(p.buyPct); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
-  ctx.strokeStyle = "#2ee59d"; ctx.lineWidth = 2; ctx.stroke();
-  // sell% line
+  pts.forEach((p,i)=>{ const x=xFor(Math.min(maxT,Math.max(minT,p.t))); const y=yForPct(p.buyPct); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.lineTo(xFor(Math.min(maxT,Math.max(minT,pts[pts.length-1].t))), H-padB);
+  ctx.lineTo(xFor(Math.min(maxT,Math.max(minT,pts[0].t))), H-padB);
+  ctx.closePath(); ctx.fillStyle=buyGrad; ctx.fill();
+
+  // buy line
   ctx.beginPath();
-  pts.forEach((p,i)=>{ const sell=100-p.buyPct; const x=xFor(p.t), y=yForPct(sell); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
-  ctx.strokeStyle = "#ff6b6b"; ctx.lineWidth = 1.5; ctx.stroke();
-  // net flow scaled line
-  const maxNet = Math.max(1000, ...pts.map(p=>Math.abs(p.net)));
+  pts.forEach((p,i)=>{ const x=xFor(Math.min(maxT,Math.max(minT,p.t))); const y=yForPct(p.buyPct); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.strokeStyle = "#2ee59d"; ctx.lineWidth = 2.2; ctx.shadowColor="rgba(46,229,157,0.35)"; ctx.shadowBlur=8; ctx.stroke(); ctx.shadowBlur=0;
+
+  // sell line
   ctx.beginPath();
-  pts.forEach((p,i)=>{ const x=xFor(p.t), y=yForPct(50 + (p.net/maxNet)*40); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
-  ctx.strokeStyle = "#dce3f2"; ctx.lineWidth = 1; ctx.stroke();
-  // last labels
+  pts.forEach((p,i)=>{ const x=xFor(Math.min(maxT,Math.max(minT,p.t))); const y=yForPct(100-p.buyPct); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.strokeStyle = "#ff6b6b"; ctx.lineWidth = 1.8; ctx.stroke();
+
+  // net line (scaled)
+  const maxNet = Math.max(5000, ...pts.map(p=>Math.abs(p.net||0)));
+  ctx.beginPath();
+  pts.forEach((p,i)=>{ const x=xFor(Math.min(maxT,Math.max(minT,p.t))); const y=yForPct(50 + ((p.net||0)/maxNet)*38); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.strokeStyle = "#7dd3fc"; ctx.lineWidth = 1.4; ctx.stroke();
+
+  // live point
   const last = pts[pts.length-1];
-  ctx.fillStyle = "#2ee59d"; ctx.fillText("buy "+last.buyPct.toFixed(0)+"%", W-78, 12);
-  ctx.fillStyle = "#ff6b6b"; ctx.fillText("sell "+(100-last.buyPct).toFixed(0)+"%", W-78, 24);
-  ctx.fillStyle = "#dce3f2"; ctx.fillText("net "+(last.net>=0?"+":"") + fmt$(Math.abs(last.net)).replace("$","$"), W-120, H-6);
+  const lx = xFor(Math.min(maxT,Math.max(minT,last.t)));
+  const ly = yForPct(last.buyPct);
+  ctx.beginPath(); ctx.arc(lx,ly,4,0,Math.PI*2); ctx.fillStyle="#2ee59d"; ctx.fill();
+  ctx.beginPath(); ctx.arc(lx,ly,8,0,Math.PI*2); ctx.strokeStyle="rgba(46,229,157,0.35)"; ctx.lineWidth=2; ctx.stroke();
+
+  // labels
+  ctx.fillStyle = "#8b96ab"; ctx.font = "10px ui-sans-serif,system-ui";
+  ctx.fillText("100", 8, yForPct(100)+3); ctx.fillText("50", 12, yForPct(50)+3); ctx.fillText("0", 16, yForPct(0)+3);
+  ctx.fillStyle = "#2ee59d"; ctx.fillText("buy "+last.buyPct.toFixed(1)+"%", padL+6, 12);
+  ctx.fillStyle = "#ff6b6b"; ctx.fillText("sell "+(100-last.buyPct).toFixed(1)+"%", padL+78, 12);
+  ctx.fillStyle = "#7dd3fc"; ctx.fillText("net "+fmtFlowUsd(last.net), padL+150, 12);
+  // live badge
+  const pulse = (Math.sin(Date.now()/250)+1)/2;
+  ctx.fillStyle = `rgba(46,229,157,${0.4+0.6*pulse})`;
+  ctx.beginPath(); ctx.arc(W-58, 10, 4, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = "#dce3f2"; ctx.fillText("LIVE", W-48, 13);
+  // time labels
+  ctx.fillStyle = "#8b96ab";
+  const ago = (ms)=> Math.round(ms/1000)+"s";
+  ctx.fillText("-5m", padL, H-4);
+  ctx.fillText("now", W-28, H-4);
+}
+let whaleChartTimer = null;
+function startWhaleLiveChart(){
+  if(whaleChartTimer) return;
+  whaleChartTimer = setInterval(()=>{
+    // keep chart moving even between polls
+    if(whaleLiveLatest){
+      const last = whaleFlowHistory[whaleFlowHistory.length-1];
+      if(last && Date.now()-last.t > 1200){
+        whaleFlowHistory.push({...last, t: Date.now()});
+        if(whaleFlowHistory.length > 300) whaleFlowHistory.splice(0, whaleFlowHistory.length-300);
+      }
+    }
+    drawWhaleFlowChart();
+    // live number tick effect
+    const netEl = $("whaleNet");
+    if(netEl && whaleLiveLatest){ netEl.style.opacity = 0.75 + 0.25*Math.abs(Math.sin(Date.now()/500)); }
+  }, 1000);
 }
 function renderWhaleWatch(d){
   const el = $("whaleList"); if (!el) return;
@@ -1227,6 +1297,7 @@ initServerSetting();
 initSwipeDeck();
 initSectionReorder();
 initWhaleRefresh();
+startWhaleLiveChart();
 connectStream();
 refresh(false);
 </script>
