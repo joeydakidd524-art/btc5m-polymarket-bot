@@ -617,6 +617,32 @@ def _micro_live_guard(order):
     return True, "ok"
 
 
+_LIVE_BAL_CACHE = {"usd": None, "ts": 0.0}
+
+
+def get_live_available_balance_usd_cached(max_age_s=30):
+    """Cached live balance lookup (for trade selection sizing)."""
+    now = time.time()
+    c = _LIVE_BAL_CACHE
+    if c.get("ts") and (now - float(c["ts"])) < max_age_s:
+        return c.get("usd")
+    if os.environ.get("POLYMARKET_LIVE_TRADING") != "1":
+        c.update({"usd": None, "ts": now})
+        return None
+    try:
+        from polymarket_us import PolymarketUS
+        if not (os.environ.get("POLYMARKET_KEY_ID") and os.environ.get("POLYMARKET_SECRET_KEY")):
+            c.update({"usd": None, "ts": now})
+            return None
+        client = PolymarketUS(key_id=os.environ["POLYMARKET_KEY_ID"], secret_key=os.environ["POLYMARKET_SECRET_KEY"])
+        usd = get_available_balance_usd(client)
+        c.update({"usd": usd, "ts": now})
+        return usd
+    except Exception:
+        c.update({"usd": None, "ts": now})
+        return None
+
+
 def get_available_balance_usd(client):
     """Best-effort available USD balance from Polymarket US client.
     Returns float USD or None if unavailable. Never raises."""
@@ -801,21 +827,18 @@ def send_order(order, client=None, log_path=None):
             _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
             return {"id": "BLOCKED-<client-init>", "dry": True, "blocked": record["blocked"]}
 
-    # Balance-aware sizing for Sweep only: use highest affordable amount.
-    # Keep Strategy A sizing unchanged.
-    is_sweep = (order.get("strategy") == "A_sweep_high_certainty") or bool(order.get("sweep"))
-    if is_sweep:
-        available_usd = get_available_balance_usd(client)
-        if available_usd is not None:
-            order, blocked_by_balance, bal_reason = cap_order_to_balance(order, available_usd)
-            record["available_balance_usd"] = round(float(available_usd), 4)
-            if bal_reason:
-                record["balance_note"] = bal_reason
-            if blocked_by_balance:
-                record["blocked"] = bal_reason
-                record["dry"] = True
-                _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
-                return {"id": "BLOCKED-<insufficient-balance>", "dry": True, "blocked": bal_reason}
+    # Balance-aware sizing safety net: cap any live trade to available balance.
+    available_usd = get_available_balance_usd(client)
+    if available_usd is not None:
+        order, blocked_by_balance, bal_reason = cap_order_to_balance(order, available_usd)
+        record["available_balance_usd"] = round(float(available_usd), 4)
+        if bal_reason:
+            record["balance_note"] = bal_reason
+        if blocked_by_balance:
+            record["blocked"] = bal_reason
+            record["dry"] = True
+            _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
+            return {"id": "BLOCKED-<insufficient-balance>", "dry": True, "blocked": bal_reason}
 
     ok, reason = _micro_live_guard(order)
     if not ok:
@@ -1520,7 +1543,10 @@ def sweep_signals(debug, market, learned=None):
             if paid < 0.85:
                 continue
 
-        sized = size_for_fixed_stake(paid, theta, SWEEP_MAX_STAKE_USD)
+        sweep_cap = SWEEP_MAX_STAKE_USD
+        if available_usd is not None:
+            sweep_cap = min(sweep_cap, max(0.0, float(available_usd) - 0.05))
+        sized = size_for_fixed_stake(paid, theta, sweep_cap)
         if not sized:
             continue
         contracts, gross_stake, net_profit_pc = sized
@@ -1600,7 +1626,7 @@ def sweep_signals(debug, market, learned=None):
     return [chosen]
 
 
-def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_context=None):
+def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_context=None, available_usd=None):
     """Pure-ish decision for one poll. Returns (signals, debug_dict).
 
     learned: optional self-correction state (logs/learned.json) — a slow
@@ -1693,11 +1719,14 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
 
         def _add_a(side, fair, paid, forced=False):
             edge = fair - paid
+            spend_cap = MAX_STAKE_PER_WINDOW
+            if available_usd is not None:
+                spend_cap = min(spend_cap, max(0.0, float(available_usd) - 0.05))
             if forced:
                 # Forced learning trades use minimum size to limit downside.
                 contracts = 1.0
                 stake = round(contracts * max(0.01, min(paid, 0.99)), 2)
-                if stake <= 0 or stake > MAX_STAKE_PER_WINDOW:
+                if stake <= 0 or stake > spend_cap:
                     return False
                 sized = (contracts, stake)
                 planned_stake = stake
@@ -1707,7 +1736,10 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 edge_surplus = max(0.0, edge - edge_floor)
                 strength = min(1.0, (conf_surplus / 0.20) * 0.6 + min(1.0, edge_surplus / 0.10) * 0.4)
                 planned_stake = A_MIN_STAKE_USD + (A_MAX_STAKE_USD - A_MIN_STAKE_USD) * strength
-                planned_stake = min(MAX_STAKE_PER_WINDOW, max(A_MIN_STAKE_USD, planned_stake))
+                planned_stake = min(spend_cap, max(A_MIN_STAKE_USD, planned_stake))
+                if planned_stake < A_MIN_STAKE_USD and available_usd is not None:
+                    debug["skip_balance"] = f"available ${available_usd:.2f} below min stake"
+                    return False
                 sized = size_for_fixed_stake(paid, theta, planned_stake)
                 if not sized:
                     return False
@@ -2730,8 +2762,9 @@ def run_once():
           f"status={market.get('status')}  market={market_slug}")
     bid, ask = get_bid_ask(market)
     candles = fetch_brti_candles(start - 180, now)
+    avail = get_live_available_balance_usd_cached()
     signals, debug = evaluate_window(start, market, bid, ask, candles, now,
-                                     learned=load_learned_state())
+                                     learned=load_learned_state(), available_usd=avail)
     print(json.dumps(debug, indent=2, default=str))
     print(f"signals this poll: {signals or 'none'}")
     return signals, debug
@@ -2869,8 +2902,10 @@ def run_loop(max_windows=None):
                 candles = timed_call("fetch_candles", fetch_brti_candles, start - 180, now)
                 mctx = market_risk_context(candles, now=now, whale_flow=whale_flow,
                                            depth=(whale_flow or {}).get("depth"))
+                avail = get_live_available_balance_usd_cached()
                 signals, debug = evaluate_window(start, market, bid, ask, candles, now,
-                                                 learned=learned, market_context=mctx)
+                                                 learned=learned, market_context=mctx, available_usd=avail)
+                debug["available_balance_usd"] = avail
                 # Whale/flow watch (public BTC spot trades) - informational alert for the bot.
                 if now - last_whale >= 60:
                     try:
