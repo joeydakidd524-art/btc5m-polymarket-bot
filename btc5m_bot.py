@@ -68,8 +68,8 @@ MAX_DRAWDOWN_PCT = float(os.environ.get("MAX_DRAWDOWN_PCT", "10"))  # % of bankr
 TARGET_PROFIT = 1.00            # legacy reference (A now sizes by risk budget)
 MAX_STAKE_PER_WINDOW = 5.00     # USD max gross stake per trade/window (hard cap)
 MAX_CONTRACTS = 100.0
-MIN_EDGE = 0.08                 # baseline edge floor (learning may tune within hard bounds)
-MIN_EDGE_HARD_FLOOR = 0.05      # learning can never go below 5c edge after fees
+MIN_EDGE = 0.06                 # baseline edge floor (learning may tune within hard bounds)
+MIN_EDGE_HARD_FLOOR = 0.04      # learning can never go below 4c edge after fees
 MIN_EDGE_HARD_CEIL = 0.10       # ...or above 10c
 TARGET_PROFIT_MIN = 0.50        # legacy learned bounds (not used as hard target)
 TARGET_PROFIT_MAX = 2.00
@@ -107,7 +107,7 @@ TRADE_REMAINING_MAX = 290       # ~10s after window open: full 5-minute picture 
 FIRST_MINUTE_REMAINING_S = 240  # t=1:00 elapsed: first-minute learn snapshot
 VERDICT_LOCK_REMAINING_S = 35   # legacy field kept for API compat; no hard lock gate
 LEARNED_TUNING_MIN_HOLDOUT = 60 # out-of-sample windows before edge/sizing tuning activates
-MIN_ABS_DIFF_FRAC = 0.0002      # min |proj - baseline| as fraction of priceToBeat
+MIN_ABS_DIFF_FRAC = 0.0001      # min |proj - baseline| as fraction of priceToBeat
 MIN_SIGMA_PROJ = 10.00          # USD floor for projected-settlement sigma.
                                 # The candle series deviates from published
                                 # stamps by up to ~$35 in fast moves (see
@@ -1770,7 +1770,7 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             # have been profitable; allow slightly smaller edge there.
             local_edge_floor = edge_floor
             if 0.40 <= paid <= 0.70 and conf >= (req + 0.03):
-                local_edge_floor = max(0.06, edge_floor - 0.02)
+                local_edge_floor = max(0.05, edge_floor - 0.01)
             # Very expensive entries need full edge (bad R/R).
             if paid >= 0.85:
                 local_edge_floor = max(local_edge_floor, edge_floor + 0.01)
@@ -2539,15 +2539,15 @@ def required_confidence(remaining_s, learned, regime=None):
     profiles = int(learned.get("profiles_windows") or 0)
     r = 150 if remaining_s is None else int(remaining_s)
     if r >= 210:      # first minute: learn-first, trade only on exceptional proof
-        base = 0.90
+        base = 0.86
     elif r >= 150:    # early mid
-        base = 0.84
+        base = 0.80
     elif r >= 90:     # mid window
-        base = 0.76
+        base = 0.72
     elif r >= 45:     # late mid
-        base = 0.77
+        base = 0.73
     else:             # final minute
-        base = 0.70
+        base = 0.66
 
     # Maturity lowers the bar slightly only after real evidence, but never much for early entries.
     maturity_bonus = clamp((profiles - CONFIDENCE_MIN_SAMPLES) / 500.0, 0.0, 1.0) * 0.05
@@ -2619,7 +2619,7 @@ def required_confidence(remaining_s, learned, regime=None):
         horizon_adj += 0.02
     # Late reversal guard (learned from real losses): mid/late windows can flip.
     if 45 <= r < 150:
-        horizon_adj += 0.03
+        horizon_adj += 0.02
 
     return round(clamp(base + regime_adj + horizon_adj - maturity_bonus, 0.60, 0.94), 4)
 
