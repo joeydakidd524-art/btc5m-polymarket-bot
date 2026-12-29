@@ -875,12 +875,12 @@ def send_order(order, client=None, log_path=None):
             bbo_source = "fallback"
         if order["side"] == "YES" and ask is not None:
             side_ask = ask
-            # Cross ask for IOC fill at best available line; add 1c buffer.
-            limit_paid = min(0.99, max(side_ask + 0.01, paid), paid + max_slip)
+            # Cross ask for IOC fill at best available line; add 2c buffer.
+            limit_paid = min(0.99, max(side_ask + 0.02, paid), paid + max_slip)
             record["side_ask"] = side_ask
         elif order["side"] == "NO" and bid is not None:
             side_ask = 1.0 - bid  # cost to buy NO
-            limit_paid = min(0.99, max(side_ask + 0.01, paid), paid + max_slip)
+            limit_paid = min(0.99, max(side_ask + 0.02, paid), paid + max_slip)
             record["side_ask"] = side_ask
         record["fresh_bbo"] = {"bid_yes": bid, "ask_yes": ask, "source": bbo_source}
     except Exception as e:
@@ -914,15 +914,27 @@ def send_order(order, client=None, log_path=None):
         try:
             oid = resp.get("id")
             if oid:
-                status = client.get(f"/v1/order/{oid}", authenticated=True)
-                o = (status or {}).get("order") or {}
+                o = {}
+                for _try in range(3):
+                    try:
+                        status = client.get(f"/v1/order/{oid}", authenticated=True)
+                        o = (status or {}).get("order") or {}
+                        if o:
+                            break
+                    except Exception:
+                        time.sleep(0.5)
                 out["order_state"] = o.get("state")
                 out["cum_quantity"] = o.get("cumQuantity")
                 out["avg_px"] = ((o.get("avgPx") or {}).get("value"))
-                if str(o.get("state", "")).upper() == "ORDER_STATE_EXPIRED" and float(o.get("cumQuantity") or 0) == 0:
+                state = str(o.get("state", "")).upper()
+                if state == "ORDER_STATE_EXPIRED" and float(o.get("cumQuantity") or 0) == 0:
                     out["fill_note"] = "expired_unfilled_ioc"
                 elif float(o.get("cumQuantity") or 0) > 0:
                     out["fill_note"] = "filled"
+                elif state in ("ORDER_STATE_FILLED", "ORDER_STATE_PARTIALLY_FILLED"):
+                    out["fill_note"] = "filled"
+                elif not o:
+                    out["status_check_error"] = "not_found_after_retries"
         except Exception as e:
             out["status_check_error"] = type(e).__name__
         return resp, out
