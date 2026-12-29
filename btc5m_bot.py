@@ -79,7 +79,7 @@ A_MAX_STAKE_USD = float(os.environ.get("A_MAX_STAKE_USD", str(MAX_STAKE_PER_WIND
 # High-certainty "sweep / loose change" lane (separate from Strategy A $1-target).
 # Targets 94-99% near-expiry positions; one trade per 5m window when possible.
 SWEEP_ENABLED = os.environ.get("SWEEP_ENABLED", "1") == "1"
-SWEEP_MAX_STAKE_USD = float(os.environ.get("SWEEP_MAX_STAKE_USD", "8.00"))
+SWEEP_MAX_STAKE_USD = float(os.environ.get("SWEEP_MAX_STAKE_USD", "10.00"))
 SWEEP_MAX_PRICE = float(os.environ.get("SWEEP_MAX_PRICE", "0.995"))
 SWEEP_MIN_TRUE_PROB = float(os.environ.get("SWEEP_MIN_TRUE_PROB", "0.94"))
 SWEEP_MIN_NET_PROFIT_PER_CONTRACT = float(os.environ.get("SWEEP_MIN_NET_PROFIT_PER_CONTRACT", "0.001"))
