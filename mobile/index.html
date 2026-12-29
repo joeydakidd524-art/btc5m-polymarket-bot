@@ -908,6 +908,13 @@ function renderLearning(d){
       row("Walk-forward backtest", `${wf.folds} folds · avg acc ${(wf.avg_accuracy*100).toFixed(0)}% · avg Brier ${wf.avg_brier} · selective PnL proxy ${wf.avg_selective_pnl_proxy}`, "OOS", "no lookahead");
   }
 
+  const health = st.self_learning_health || {};
+  const issues = (health.issues||[]).join("; ");
+  row("Self-learning health", `${health.automated?"Automated":"Manual"} · ${health.update_trigger||"window resolution"}${issues ? " · issues: "+issues : " · no issues"}`, health.healthy ? "HEALTHY" : "CHECK", health.healthy ? "ok" : "needs attention");
+  const ex = st.execution_learning || {};
+  if(ex.samples){
+    row("Execution learning (live orders)", `samples ${ex.samples} · fill ${(Number(ex.fill_rate||0)*100).toFixed(0)}% · expired-unfilled ${(Number(ex.expire_unfilled_rate||0)*100).toFixed(0)}%`, `${ex.filled||0}/${ex.samples}`, "auto-tunes slippage");
+  }
   row("Windows profiled", `${pr.windows||0} settled 5m windows recorded`, String(pr.windows||0), "grows every window");
   row("Sigma self-correction",
       `×${Number(st.sigma_multiplier||1).toFixed(2)} from ${st.sigma_samples||0} lock samples (activates at 30; raw ratio EMA ${st.sigma_ratio_ema!=null?Number(st.sigma_ratio_ema).toFixed(2):"—"})`,
