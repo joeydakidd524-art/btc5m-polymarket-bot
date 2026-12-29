@@ -81,10 +81,11 @@ if A_MIN_STAKE_USD < 1.00:
 # High-certainty "sweep / loose change" lane (separate from Strategy A $1-target).
 # Targets 94-99% near-expiry positions; one trade per 5m window when possible.
 SWEEP_ENABLED = os.environ.get("SWEEP_ENABLED", "1") == "1"
+SWEEP_FORCE_EVERY_WINDOW = os.environ.get("SWEEP_FORCE_EVERY_WINDOW", "0") == "1"
 SWEEP_MIN_STAKE_USD = float(os.environ.get("SWEEP_MIN_STAKE_USD", "3.00"))
 SWEEP_MAX_STAKE_USD = float(os.environ.get("SWEEP_MAX_STAKE_USD", "10.00"))
 SWEEP_MAX_PRICE = float(os.environ.get("SWEEP_MAX_PRICE", "0.995"))
-SWEEP_MIN_TRUE_PROB = float(os.environ.get("SWEEP_MIN_TRUE_PROB", "0.94"))
+SWEEP_MIN_TRUE_PROB = float(os.environ.get("SWEEP_MIN_TRUE_PROB", "0.55" if SWEEP_FORCE_EVERY_WINDOW else "0.94"))
 SWEEP_MIN_NET_PROFIT_PER_CONTRACT = float(os.environ.get("SWEEP_MIN_NET_PROFIT_PER_CONTRACT", "0.001"))
 SWEEP_MAX_SPREAD = float(os.environ.get("SWEEP_MAX_SPREAD", "0.03"))
 SWEEP_MIN_REMAINING_S = int(os.environ.get("SWEEP_MIN_REMAINING_S", "8"))
@@ -755,11 +756,13 @@ def cashout_live_positions(client=None):
             continue
         # place sell IOC
         try:
+            px = math.ceil(float(price_value) * 100) / 100.0
+            px = min(0.99, max(0.01, px))
             sdk_order = {
                 "marketSlug": slug,
                 "intent": intent,
                 "type": "ORDER_TYPE_LIMIT",
-                "price": {"value": f"{float(price_value):.4f}", "currency": "USD"},
+                "price": {"value": f"{px:.2f}", "currency": "USD"},
                 "quantity": qty,
                 "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
                 "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
@@ -1015,8 +1018,9 @@ def send_order(order, client=None, log_path=None):
         record["exec_buffer"] = round(buf, 4)
     except Exception as e:
         record["bbo_lookup_error"] = type(e).__name__
-    # Final safety: keep limit sane
-    limit_paid = round(min(0.99, max(0.01, limit_paid)), 4)
+    # Final safety: keep limit sane and on 0.01 tick (Polymarket US).
+    limit_paid = math.ceil(min(0.99, max(0.01, limit_paid)) * 100) / 100.0
+    limit_paid = round(min(0.99, max(0.01, limit_paid)), 2)
 
     def _place_once(limit_paid_local, cid):
         sdk = {
@@ -1024,7 +1028,7 @@ def send_order(order, client=None, log_path=None):
             "intent": ("ORDER_INTENT_BUY_LONG" if order["side"] == "YES"
                        else "ORDER_INTENT_BUY_SHORT"),
             "type": "ORDER_TYPE_LIMIT",
-            "price": {"value": f"{yes_price_for(order['side'], limit_paid_local):.4f}",
+            "price": {"value": f"{yes_price_for(order['side'], limit_paid_local):.2f}",
                       "currency": "USD"},
             "quantity": order["contracts"],
             "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
@@ -1637,7 +1641,7 @@ def sweep_signals(debug, market, learned=None):
         (ask_yes is not None and ask_yes >= 0.94) or
         (bid_yes is not None and (1.0 - bid_yes) >= 0.94))
     # Don't fight extreme chaos unless the signal is already a clear 94%+ lock.
-    if (debug.get("market_risk") == "high" or debug.get("cascade_risk") == "high") and not (final_minute_window and strong_94):
+    if (debug.get("market_risk") == "high" or debug.get("cascade_risk") == "high") and not (final_minute_window and (strong_94 or SWEEP_FORCE_EVERY_WINDOW)):
         debug["sweep_skip"] = "high_risk"
         return []
 
@@ -1688,7 +1692,7 @@ def sweep_signals(debug, market, learned=None):
             continue
         min_prob = min(0.9995, SWEEP_MIN_TRUE_PROB + extra_prob)
         # "Guaranteed" last-minute lock: 94%+ model prob OR market already priced 94%+ in the last minute.
-        final_minute_lock = (rem <= 60 and (true_prob >= 0.94 or paid >= 0.94))
+        final_minute_lock = (rem <= 60 and (true_prob >= 0.94 or paid >= 0.94 or SWEEP_FORCE_EVERY_WINDOW))
         market_implied = paid >= 0.96 and rem <= 75
         effective_min_prob = min_prob if not market_implied else min(min_prob, 0.93)
         if true_prob < effective_min_prob and not final_minute_lock:
@@ -1785,14 +1789,14 @@ def sweep_signals(debug, market, learned=None):
     is_98_99 = chosen_prob >= 0.98
     is_94_97 = 0.94 <= chosen_prob < 0.98
     high_price = chosen_price >= 0.96
-    final_minute_lock = rem <= 60 and (chosen_prob >= 0.94 or high_price)
+    final_minute_lock = rem <= 60 and (chosen_prob >= 0.94 or high_price or SWEEP_FORCE_EVERY_WINDOW)
 
     # Last-minute Sweep rule:
     # - 60s..31s: take 98/99% or market-priced 96c+ lockups immediately.
     # - 30s..8s:  take any 94%+ guaranteed lock (this is the "guaranteed" sweep window).
     if not final_minute_lock:
         return []
-    if rem > 30 and not (is_98_99 or high_price):
+    if rem > 30 and not (is_98_99 or high_price or SWEEP_FORCE_EVERY_WINDOW):
         # 94-97% waits for the late "guaranteed" window (<=30s left) unless it's already 98/99%.
         debug["sweep_wait"] = f"94_97_wait_late_window rem={rem}s prob={chosen_prob:.3f}"
         return []
