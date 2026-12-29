@@ -1489,7 +1489,8 @@ def market_risk_context(candles, now=None, whale_flow=None, depth=None):
     level = "high" if risk_points >= 3 else "medium" if risk_points >= 1.5 else "low"
     return {"timing": timing, "cascade": cascade, "depth": depth,
             "taker_buy_pct": taker_buy_pct, "futures_taker_ratio": fut_ratio,
-            "risk_level": level, "risk_points": risk_points, "reasons": reasons}
+            "risk_level": level, "risk_points": risk_points, "reasons": reasons,
+            "whale_flow": whale_flow}
 
 
 def learning_probe_signal(debug, market):
@@ -1895,6 +1896,20 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
         debug["market_risk_reasons"] = ctx.get("reasons", [])
         debug["cascade_risk"] = ((ctx.get("cascade") or {}).get("risk") if isinstance(ctx, dict) else None)
         debug["move_pct_5m"] = ((ctx.get("cascade") or {}).get("move_pct") if isinstance(ctx, dict) else None)
+        wf = (ctx.get("whale_flow") or {}) if isinstance(ctx, dict) else {}
+        whale_buy_pct = wf.get("buy_pct")
+        whale_net_usd = wf.get("net_usd")
+        big_sells = [w for w in (wf.get("largest") or []) if w.get("side") == "sell" and float(w.get("quote_usd") or 0) >= 100000]
+        big_buys = [w for w in (wf.get("largest") or []) if w.get("side") == "buy" and float(w.get("quote_usd") or 0) >= 100000]
+        whale_bias = "neutral"
+        if (isinstance(whale_buy_pct, (int, float)) and whale_buy_pct <= 35) or (isinstance(whale_net_usd, (int, float)) and whale_net_usd <= -100000) or big_sells:
+            whale_bias = "DOWN"
+        if (isinstance(whale_buy_pct, (int, float)) and whale_buy_pct >= 65) or (isinstance(whale_net_usd, (int, float)) and whale_net_usd >= 100000) or big_buys:
+            # if both sides fire, keep neutral
+            whale_bias = "UP" if whale_bias != "DOWN" else "neutral"
+        debug["whale_bias"] = whale_bias
+        debug["whale_big_sell_usd"] = max([float(w.get("quote_usd") or 0) for w in big_sells], default=0.0)
+        debug["whale_big_buy_usd"] = max([float(w.get("quote_usd") or 0) for w in big_buys], default=0.0)
         debug.update({"confidence": conf, "confidence_required": req,
                       "confidence_reason": conf_reason,
                       "horizon": horizon_bucket(remaining),
@@ -2018,6 +2033,17 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                                 continue
                             if paid > 0.75:
                                 local_req = max(local_req, req + 0.10)
+            # Whale-flow bias (public Binance spot/futures): factor into direction.
+            if whale_bias == "DOWN" and side == "YES":
+                local_req = max(local_req, req + 0.08)
+                if debug.get("whale_big_sell_usd", 0) >= 100000 and conf < (local_req + 0.05):
+                    debug[f"skip_{side}"] = f"blocked: whale sell pressure (${debug.get('whale_big_sell_usd',0):,.0f} big sell / buy% {whale_buy_pct})"
+                    continue
+            if whale_bias == "UP" and side == "NO":
+                local_req = max(local_req, req + 0.08)
+                if debug.get("whale_big_buy_usd", 0) >= 100000 and conf < (local_req + 0.05):
+                    debug[f"skip_{side}"] = f"blocked: whale buy pressure (${debug.get('whale_big_buy_usd',0):,.0f} big buy / buy% {whale_buy_pct})"
+                    continue
             effective_req = local_req
             if value_mode:
                 # Opportunistic small value trade: big edge on cheap side.
