@@ -2141,9 +2141,6 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
     except Exception:
         pass
     return signals, debug
-    except Exception:
-        pass
-    return signals, debug
 
 
 def window_verdict(signals, debug, a_trade, market_slug, now):
