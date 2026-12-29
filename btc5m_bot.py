@@ -40,6 +40,7 @@ import datetime
 import json
 import math
 import os
+import re
 import statistics
 import sys
 import time
@@ -752,10 +753,38 @@ def cashout_live_positions(client=None):
         profit_per = sell_price - entry
         profit_pct = (profit_per / entry) if entry > 0 else 0
         profit_usd = profit_per * qty
-        if profit_per <= 0:
+        # Smart cashout sensor: track peak and protect profit based on risk/giveback.
+        peak = float(p.get("peak_profit_pct") or 0.0)
+        if profit_pct > peak:
+            p["peak_profit_pct"] = round(profit_pct, 6)
+            p["peak_sell_price"] = round(float(sell_price), 6)
+            peak = profit_pct
+            changed = True
+        # time-left risk (if this is a 5m market slug)
+        rem = None
+        m = re.search(r"-(\d{10})$", str(slug or ""))
+        if m:
+            try:
+                end_ts = int(m.group(1)) + 300
+                rem = end_ts - int(time.time())
+            except Exception:
+                rem = None
+        giveback_pct = float(os.environ.get("LIVE_CASHOUT_GIVEBACK_PCT", "0.35"))  # give back 35% of peak
+        min_peak_for_trail = float(os.environ.get("LIVE_CASHOUT_TRAIL_MIN_PEAK_PCT", "0.20"))
+        late_sec = int(os.environ.get("LIVE_CASHOUT_LATE_SEC", "75"))
+        late_min_profit = float(os.environ.get("LIVE_CASHOUT_LATE_MIN_PROFIT_PCT", "0.10"))
+        reason = None
+        if profit_pct >= pos_take_profit_pct:
+            reason = "target_profit"
+        elif peak >= min_peak_for_trail and profit_pct <= (peak * (1.0 - giveback_pct)) and profit_pct > 0:
+            reason = "trailing_giveback"
+        elif rem is not None and rem <= late_sec and profit_pct >= late_min_profit:
+            reason = "late_window_lock_profit"
+        elif rem is not None and rem <= 25 and profit_pct > 0:
+            reason = "near_expiry_take_profit"
+        if reason is None:
             continue
-        if profit_pct < pos_take_profit_pct and profit_usd < take_profit_min:
-            continue
+        record_reason = reason
         # place sell IOC
         try:
             px = math.ceil(float(price_value) * 100) / 100.0
@@ -784,6 +813,7 @@ def cashout_live_positions(client=None):
                     p["cashout_price"] = sell_price
                     p["cashout_profit_usd"] = round(profit_usd, 4)
                     p["cashout_ts"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    p["cashout_reason"] = record_reason
                     cashed += 1
                     changed = True
             except Exception:
@@ -793,6 +823,8 @@ def cashout_live_positions(client=None):
                 "marketSlug": slug, "side": side, "quantity": qty,
                 "entry_price": entry, "sell_price": sell_price,
                 "profit_usd_est": round(profit_usd, 4), "profit_pct": round(profit_pct, 4),
+                "peak_profit_pct": round(float(p.get("peak_profit_pct") or 0.0), 4),
+                "reason": record_reason,
                 "order_id": oid, "state": state, "dry": False,
             })
         except Exception as e:
