@@ -555,7 +555,7 @@ function render(d){
   const per = paper.per_strategy || {};
   const names = {
     A_projection:["A · Projection","full window, confidence-backed (only strategy)"],
-    A_sweep_high_certainty:["A · Sweep","late high-certainty loose-change lane (separate cap)"]
+    A_sweep_high_certainty:["A · Sweep","late locked-only high-certainty lane (tiny stake, strict buffer)"]
   };
   const keys = [...Object.keys(names), ...Object.keys(per).filter(k=>!names[k])];
   $("stratList").innerHTML = keys.map(k => {
