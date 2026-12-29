@@ -553,13 +553,22 @@ function render(d){
   }
 
   const per = paper.per_strategy || {};
-  const names = {A_projection:["A · Projection","full window, confidence-backed (only strategy)"]};
-  $("stratList").innerHTML = Object.keys(names).map(k => {
+  const names = {
+    A_projection:["A · Projection","full window, confidence-backed (only strategy)"],
+    A_sweep_high_certainty:["A · Sweep","late high-certainty loose-change lane (separate cap)"]
+  };
+  const keys = [...Object.keys(names), ...Object.keys(per).filter(k=>!names[k])];
+  $("stratList").innerHTML = keys.map(k => {
+    const label = names[k] || [k.replace(/_/g," "), "strategy"];
     const s = per[k];
-    if (!s) return `<div class="strat"><div><div class="nm">${names[k][0]}</div><div class="ds">${names[k][1]}</div></div><div class="amt"><b>—</b><span class="s">no trades yet</span></div></div>`;
+    if (!s) return `<div class="strat"><div><div class="nm">${label[0]}</div><div class="ds">${label[1]}</div></div><div class="amt"><b>—</b><span class="s">no trades yet</span></div></div>`;
     const pnl = s.pnl_net, cls = pnl >= 0 ? "up" : "down";
     const wr = (s.wins + s.losses) > 0 ? ((s.wins / (s.wins + s.losses)) * 100).toFixed(0) + "%" : "—";
-    return `<div class="strat"><div><div class="nm">${names[k][0]}</div><div class="ds">${names[k][1]} · ${s.n} trades · ${s.wins}W/${s.losses}L · win rate ${wr}</div></div><div class="amt"><b class="${cls}">${pnl>=0?"+":""}${fmt$(pnl).replace("$","$")}</b><span class="s">pnl</span></div></div>`;
+    const n = s.n ?? s.trades ?? 0;
+    const wins = s.wins ?? 0;
+    const losses = s.losses ?? Math.max(0, n - wins);
+    const rate = wr !== "—" ? wr : (n ? ((wins/n)*100).toFixed(0)+"%" : "—");
+    return `<div class="strat"><div><div class="nm">${label[0]}</div><div class="ds">${label[1]} · ${n} trades · ${wins}W/${losses}L · win rate ${rate}</div></div><div class="amt"><b class="${cls}">${pnl>=0?"+":""}${fmt$(pnl).replace("$","$")}</b><span class="s">pnl</span></div></div>`;
   }).join("");
 
   const cal = d.calibration || {};
