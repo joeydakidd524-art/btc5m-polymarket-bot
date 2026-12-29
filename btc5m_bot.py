@@ -1223,6 +1223,7 @@ def sweep_signals(debug, market, learned=None):
         p_conservative = max(0.0, min(1.0, true_prob - 0.003))
         expected_net = round(contracts * (p_conservative * net_profit_pc - (1.0 - p_conservative) * (paid + fee_per_contract(paid, theta, rebate=True))), 4)
         if expected_net <= 0:
+            debug["sweep_skip"] = "ev_not_positive"
             continue
         score = (true_prob * 1000) + (bps * 0.1) + (net_profit_pc * 10) - (paid * 2)
         candidates.append({
