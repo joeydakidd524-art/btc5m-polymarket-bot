@@ -1538,7 +1538,7 @@ def learning_probe_signal(debug, market):
     # Decision window: no fixed entry time. Wait for peak confidence seen in-window,
     # then enter once confidence dips from peak (or very late safety).
     # Safer active mode: one small probe per window, but avoid early/weak entries.
-    if rem > 120:
+    if rem > 150:
         return None
     if rem < 8:
         return None
@@ -3161,7 +3161,7 @@ def run_loop(max_windows=None):
                                                  learned=learned, market_context=mctx, available_usd=avail)
                 debug["available_balance_usd"] = avail
                 # Whale/flow watch (public BTC spot trades) - informational alert for the bot.
-                if now - last_whale >= 60:
+                if now - last_whale >= 15:
                     try:
                         wtr = fetch_binance_trades(limit=200)
                         whale_flow = whale_flow_summary(wtr)
