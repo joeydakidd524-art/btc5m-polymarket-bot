@@ -182,8 +182,14 @@
   <div class="inner" id="whaleInner">
   <p class="note" id="whaleNote">Watching recent BTC spot trades and order book pressure.</p>
   <p class="note">External context only (Binance spot/futures). It can help explain sharp 5-minute wicks, but it does <b>not</b> change the Polymarket/BRTI trading signal.</p>
-  <canvas id="whaleFlowChart" height="180" style="width:100%;height:180px;display:block;margin:10px 0 6px;border-radius:14px;background:#0b0f16;border:1px solid #24304a;box-shadow:0 8px 24px rgba(0,0,0,.25)"></canvas>
-  <p class="note" id="whaleFlowChartNote" style="margin-top:-2px">LIVE 5m flow (updates every second): green=buy pressure, red=sell pressure, blue=net whale flow.</p>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 6px">
+    <span style="font-size:11px;color:#2ee59d;font-weight:700">● Buying</span>
+    <span style="font-size:11px;color:#ff6b6b;font-weight:700">● Selling</span>
+    <span style="font-size:11px;color:#7dd3fc;font-weight:700">● Net money flow</span>
+    <span style="font-size:11px;color:#dce3f2;font-weight:700;margin-left:auto">LIVE</span>
+  </div>
+  <canvas id="whaleFlowChart" height="190" style="width:100%;height:190px;display:block;margin:0 0 6px;border-radius:14px;background:#0b0f16;border:1px solid #24304a;box-shadow:0 8px 24px rgba(0,0,0,.25)"></canvas>
+  <p class="note" id="whaleFlowChartNote" style="margin-top:-2px">Simple view: green up = more buying. red up = more selling. blue line = net money in/out.</p>
   <div class="grid" id="whaleStats">
     <div class="stat"><div class="k">Buy flow</div><div class="v" id="whaleBuy">—</div></div>
     <div class="stat"><div class="k">Sell flow</div><div class="v" id="whaleSell">—</div></div>
@@ -668,38 +674,53 @@ function drawWhaleFlowChart(){
   const ctx = c.getContext("2d");
   const dpr = window.devicePixelRatio || 1;
   const W = c.clientWidth || 320;
-  const H = c.clientHeight || 170;
+  const H = c.clientHeight || 190;
   c.width = Math.floor(W*dpr); c.height = Math.floor(H*dpr);
   ctx.setTransform(dpr,0,0,dpr,0,0);
   ctx.clearRect(0,0,W,H);
-  // background
   const bg = ctx.createLinearGradient(0,0,0,H);
   bg.addColorStop(0,"#101827"); bg.addColorStop(1,"#0b0f16");
   ctx.fillStyle = bg; ctx.fillRect(0,0,W,H);
 
   const now = Date.now();
   const windowMs = 5*60*1000;
-  const pts0 = whaleFlowHistory.filter(p=>now-p.t <= windowMs);
-  const pts = pts0.length ? pts0 : whaleFlowHistory.slice(-120);
+  const pts = whaleFlowHistory.filter(p=>now-p.t <= windowMs);
+  const padL=42,padR=10,padT=28,padB=24;
+  const yForPct = (p)=> (H-padB) - (H-padT-padB) * (p/100);
+  const pulse = (Math.sin(Date.now()/260)+1)/2;
+
   if(pts.length < 2){
-    ctx.fillStyle = "#9aa7bf"; ctx.font = "12px ui-sans-serif,system-ui";
-    ctx.fillText("Live whale feed connecting…", 14, H/2);
-    ctx.fillStyle = "#2ee59d"; ctx.fillText("● LIVE", W-52, 18);
+    ctx.fillStyle="#9aa7bf"; ctx.font="12px ui-sans-serif,system-ui";
+    ctx.fillText("Waiting for live whale data…", 14, H/2);
+    ctx.fillStyle=`rgba(46,229,157,${0.4+0.6*pulse})`; ctx.beginPath(); ctx.arc(W-58, 12, 4,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle="#dce3f2"; ctx.fillText("LIVE", W-48, 16);
     return;
   }
   const minT = now-windowMs;
   const maxT = now;
-  const padL=36,padR=10,padT=16,padB=20;
   const xFor = (t)=> padL + (W-padL-padR) * ((t-minT)/Math.max(1,(maxT-minT)));
-  const yForPct = (p)=> (H-padB) - (H-padT-padB) * (p/100);
 
-  // subtle baseline only
-  ctx.strokeStyle = "rgba(255,255,255,0.06)"; ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(padL, yForPct(50)); ctx.lineTo(W-padR, yForPct(50)); ctx.stroke();
+  // soft labels
+  ctx.fillStyle="#6f7d95"; ctx.font="10px ui-sans-serif,system-ui";
+  ctx.fillText("More", 6, padT+4); ctx.fillText("Less", 6, H-padB);
+  ctx.fillText("-5m", padL, H-6); ctx.fillText("now", W-28, H-6);
+  ctx.strokeStyle="rgba(255,255,255,0.06)"; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(padL,yForPct(50)); ctx.lineTo(W-padR,yForPct(50)); ctx.stroke();
+
+  const maxNet = Math.max(5000, ...pts.map(p=>Math.abs(p.net||0)));
+  // sell area (light)
+  const sellGrad = ctx.createLinearGradient(0,padT,0,H-padB);
+  sellGrad.addColorStop(0,"rgba(255,107,107,0.16)");
+  sellGrad.addColorStop(1,"rgba(255,107,107,0.00)");
+  ctx.beginPath();
+  pts.forEach((p,i)=>{ const x=xFor(Math.min(maxT,Math.max(minT,p.t))); const y=yForPct(100-p.buyPct); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.lineTo(xFor(Math.min(maxT,Math.max(minT,pts[pts.length-1].t))), H-padB);
+  ctx.lineTo(xFor(Math.min(maxT,Math.max(minT,pts[0].t))), H-padB);
+  ctx.closePath(); ctx.fillStyle=sellGrad; ctx.fill();
 
   // buy area
   const buyGrad = ctx.createLinearGradient(0,padT,0,H-padB);
-  buyGrad.addColorStop(0,"rgba(46,229,157,0.28)");
+  buyGrad.addColorStop(0,"rgba(46,229,157,0.24)");
   buyGrad.addColorStop(1,"rgba(46,229,157,0.00)");
   ctx.beginPath();
   pts.forEach((p,i)=>{ const x=xFor(Math.min(maxT,Math.max(minT,p.t))); const y=yForPct(p.buyPct); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
@@ -707,47 +728,50 @@ function drawWhaleFlowChart(){
   ctx.lineTo(xFor(Math.min(maxT,Math.max(minT,pts[0].t))), H-padB);
   ctx.closePath(); ctx.fillStyle=buyGrad; ctx.fill();
 
-  // buy line
+  // net line
   ctx.beginPath();
-  pts.forEach((p,i)=>{ const x=xFor(Math.min(maxT,Math.max(minT,p.t))); const y=yForPct(p.buyPct); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
-  ctx.strokeStyle = "#2ee59d"; ctx.lineWidth = 2.2; ctx.shadowColor="rgba(46,229,157,0.35)"; ctx.shadowBlur=8; ctx.stroke(); ctx.shadowBlur=0;
+  pts.forEach((p,i)=>{ const x=xFor(Math.min(maxT,Math.max(minT,p.t))); const y=yForPct(50 + ((p.net||0)/maxNet)*36); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.strokeStyle="#7dd3fc"; ctx.lineWidth=1.6; ctx.stroke();
 
   // sell line
   ctx.beginPath();
   pts.forEach((p,i)=>{ const x=xFor(Math.min(maxT,Math.max(minT,p.t))); const y=yForPct(100-p.buyPct); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
-  ctx.strokeStyle = "#ff6b6b"; ctx.lineWidth = 1.8; ctx.stroke();
+  ctx.strokeStyle="#ff6b6b"; ctx.lineWidth=2.2; ctx.shadowColor="rgba(255,107,107,0.35)"; ctx.shadowBlur=8; ctx.stroke(); ctx.shadowBlur=0;
 
-  // net line (scaled)
-  const maxNet = Math.max(5000, ...pts.map(p=>Math.abs(p.net||0)));
+  // buy line
   ctx.beginPath();
-  pts.forEach((p,i)=>{ const x=xFor(Math.min(maxT,Math.max(minT,p.t))); const y=yForPct(50 + ((p.net||0)/maxNet)*38); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
-  ctx.strokeStyle = "#7dd3fc"; ctx.lineWidth = 1.4; ctx.stroke();
+  pts.forEach((p,i)=>{ const x=xFor(Math.min(maxT,Math.max(minT,p.t))); const y=yForPct(p.buyPct); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.strokeStyle="#2ee59d"; ctx.lineWidth=2.4; ctx.shadowColor="rgba(46,229,157,0.35)"; ctx.shadowBlur=8; ctx.stroke(); ctx.shadowBlur=0;
 
-  // live point
   const last = pts[pts.length-1];
   const lx = xFor(Math.min(maxT,Math.max(minT,last.t)));
-  const ly = yForPct(last.buyPct);
-  ctx.beginPath(); ctx.arc(lx,ly,4,0,Math.PI*2); ctx.fillStyle="#2ee59d"; ctx.fill();
-  ctx.beginPath(); ctx.arc(lx,ly,8,0,Math.PI*2); ctx.strokeStyle="rgba(46,229,157,0.35)"; ctx.lineWidth=2; ctx.stroke();
+  const buyY = yForPct(last.buyPct);
+  const sellY = yForPct(100-last.buyPct);
+  const netY = yForPct(50 + ((last.net||0)/maxNet)*36);
 
-  // labels
-  ctx.fillStyle = "#8b96ab"; ctx.font = "10px ui-sans-serif,system-ui";
-  ctx.fillText("100", 8, yForPct(100)+3); ctx.fillText("50", 12, yForPct(50)+3); ctx.fillText("0", 16, yForPct(0)+3);
-  ctx.fillStyle = "#2ee59d"; ctx.fillText("buy "+last.buyPct.toFixed(1)+"%", padL+6, 12);
-  ctx.fillStyle = "#ff6b6b"; ctx.fillText("sell "+(100-last.buyPct).toFixed(1)+"%", padL+78, 12);
-  ctx.fillStyle = "#7dd3fc"; ctx.fillText("net "+fmtFlowUsd(last.net), padL+150, 12);
-  // live badge
-  const pulse = (Math.sin(Date.now()/250)+1)/2;
-  ctx.fillStyle = `rgba(46,229,157,${0.4+0.6*pulse})`;
-  ctx.beginPath(); ctx.arc(W-58, 10, 4, 0, Math.PI*2); ctx.fill();
-  ctx.fillStyle = "#dce3f2"; ctx.fillText("LIVE", W-48, 13);
-  // time labels
-  ctx.fillStyle = "#8b96ab";
-  const ago = (ms)=> Math.round(ms/1000)+"s";
-  ctx.fillText("-5m", padL, H-4);
-  ctx.fillText("now", W-28, H-4);
+  // live markers (all pulsing)
+  function dot(x,y,color,glow){
+    ctx.beginPath(); ctx.arc(x,y,7+2*pulse,0,Math.PI*2); ctx.fillStyle=glow; ctx.fill();
+    ctx.beginPath(); ctx.arc(x,y,3.5,0,Math.PI*2); ctx.fillStyle=color; ctx.fill();
+  }
+  dot(lx,sellY,"#ff6b6b","rgba(255,107,107,0.18)");
+  dot(lx,buyY,"#2ee59d","rgba(46,229,157,0.18)");
+  dot(lx,netY,"#7dd3fc","rgba(125,211,252,0.18)");
+
+  // plain header values
+  ctx.font="bold 12px ui-sans-serif,system-ui";
+  ctx.fillStyle="#2ee59d"; ctx.fillText("Buying "+last.buyPct.toFixed(1)+"%", padL, 14);
+  ctx.fillStyle="#ff6b6b"; ctx.fillText("Selling "+(100-last.buyPct).toFixed(1)+"%", padL+98, 14);
+  ctx.fillStyle="#7dd3fc"; ctx.fillText("Net "+fmtFlowUsd(last.net), padL+205, 14);
+
+  // LIVE badge
+  ctx.fillStyle=`rgba(46,229,157,${0.4+0.6*pulse})`; ctx.beginPath(); ctx.arc(W-52, 12,4,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="#dce3f2"; ctx.font="10px ui-sans-serif,system-ui"; ctx.fillText("LIVE", W-44, 16);
+
+  // simple meaning
+  const msg = last.buyPct >= 55 ? "More people are buying than selling right now." : last.buyPct <= 45 ? "More people are selling than buying right now." : "Buying and selling are about even right now.";
+  const note = $("whaleFlowChartNote"); if(note) note.textContent = msg + " (Live 5m chart)";
 }
-let whaleChartTimer = null;
 function startWhaleLiveChart(){
   if(whaleChartTimer) return;
   whaleChartTimer = setInterval(()=>{
