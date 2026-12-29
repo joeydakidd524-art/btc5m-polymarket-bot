@@ -1142,9 +1142,15 @@ def learning_probe_signal(debug, market):
 
 
 def sweep_signals(debug, market, learned=None):
-    """High-value 98-99% sweep (separate from Strategy A).
-    One trade per 5m window: finds best near-expiry 98/99%+ side above/below PTB
-    with strict guards. No loose trades."""
+    """Last-minute "Sweep": automated high-certainty BUY/SELL.
+
+    Goal (user intent): in the final minute of a 5m window (60s down to ~8s),
+    when the model/market indicates a near-guaranteed outcome (>=94-95%+),
+    take the obvious side automatically (one sweep per window).
+
+    Safety: only fires when price is on the correct side of priceToBeat, with
+    spread/size/probability guards and self-correction from past sweep losses.
+    """
     if not SWEEP_ENABLED:
         return []
     rem = debug.get("remaining_s")
@@ -1165,15 +1171,22 @@ def sweep_signals(debug, market, learned=None):
     if ptb is None or fair_up is None or diff is None or cur is None:
         debug["sweep_skip"] = "missing_data"
         return []
+
+    # Sweep is a last-minute mode: evaluate in the final minute.
     final_minute_window = rem <= 60
-    strong_94 = (max(fair_up, 1.0 - fair_up) >= 0.94) or ((ask_yes is not None and ask_yes >= 0.94) or (bid_yes is not None and (1.0 - bid_yes) >= 0.94))
+    strong_94 = (max(fair_up, 1.0 - fair_up) >= 0.94) or (
+        (ask_yes is not None and ask_yes >= 0.94) or
+        (bid_yes is not None and (1.0 - bid_yes) >= 0.94))
+    # Don't fight extreme chaos unless the signal is already a clear 94%+ lock.
     if (debug.get("market_risk") == "high" or debug.get("cascade_risk") == "high") and not (final_minute_window and strong_94):
         debug["sweep_skip"] = "high_risk"
         return []
+
     theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
     if ask_yes is not None and bid_yes is not None:
         spread = ask_yes - bid_yes
         if spread < 0 or spread > SWEEP_MAX_SPREAD:
+            debug["sweep_skip"] = "spread"
             return []
 
     learned = learned or {}
@@ -1193,9 +1206,9 @@ def sweep_signals(debug, market, learned=None):
     buf = max(SWEEP_BUFFER_USD + extra_buf, (SWEEP_BUFFER_SIGMA * sigma_v) + extra_buf)
     bps = abs(float(diff)) / max(float(ptb), 1.0) * 10000.0
 
-    # Evaluate both sides and keep best qualifying 98/99% candidate.
+    # Evaluate both sides and keep the best qualifying near-certain candidate.
     candidates = []
-    # Fallback executable/limit price when ask is missing (user-enabled).
+    # Fallback executable/limit price when ask is missing.
     outcome_yes = None
     try:
         ops = market.get("outcomePrices") or []
@@ -1210,18 +1223,25 @@ def sweep_signals(debug, market, learned=None):
         sides.append(("YES", fair_up, yes_buy))
     if no_buy is not None:
         sides.append(("NO", 1.0 - fair_up, no_buy))
+
     for side, true_prob, paid in sides:
         if paid is None or paid <= 0 or paid > SWEEP_MAX_PRICE:
             continue
         min_prob = min(0.9995, SWEEP_MIN_TRUE_PROB + extra_prob)
+        # "Guaranteed" last-minute lock: 94%+ model prob OR market already priced 94%+ in the last minute.
         final_minute_lock = (rem <= 60 and (true_prob >= 0.94 or paid >= 0.94))
-        # 94-99% targets: prefer 98/99%, but allow 94%+ with significant expiry buffer.
-        # Price-implied high-certainty path: market already prices 96-99c and BRTI is far past PTB.
         market_implied = paid >= 0.96 and rem <= 75
         effective_min_prob = min_prob if not market_implied else min(min_prob, 0.93)
         if true_prob < effective_min_prob and not final_minute_lock:
             continue
-        # Must be significantly on correct side of PTB and near expiry line.
+
+        # Must be on the correct side of the live price-vs-PTB line.
+        if side == "YES" and cur < ptb:
+            continue
+        if side == "NO" and cur > ptb:
+            continue
+
+        # Before the last-minute lock, require stronger distance/time-above confirmation.
         if not final_minute_lock:
             if bps < (SWEEP_MIN_BUFFER_BPS + (1.0 if extra_buf else 0.0)):
                 continue
@@ -1235,17 +1255,11 @@ def sweep_signals(debug, market, learned=None):
                     continue
                 if tap is not None and tap > 0.30:
                     continue
-            # significant expiring time for 94-97% entries (unless market already prices 96c+)
-            if true_prob < 0.98 and rem > 60 and not (paid >= 0.96 and rem <= 75):
+            if true_prob < 0.98 and rem > 60 and not market_implied:
                 continue
             if paid < 0.85:
                 continue
-        else:
-            # Final-minute 94%+ lock: only require correct side of PTB.
-            if side == "YES" and cur < ptb:
-                continue
-            if side == "NO" and cur > ptb:
-                continue
+
         sized = size_for_fixed_stake(paid, theta, SWEEP_MAX_STAKE_USD)
         if not sized:
             continue
@@ -1257,7 +1271,13 @@ def sweep_signals(debug, market, learned=None):
         if expected_net <= 0 and not final_minute_lock:
             debug["sweep_skip"] = "ev_not_positive"
             continue
+
         score = (true_prob * 1000) + (bps * 0.1) + (net_profit_pc * 10) - (paid * 2)
+        # Prefer the clearest late lock when probabilities are similar.
+        if final_minute_lock:
+            score += 5
+        if rem <= 30:
+            score += 2
         candidates.append({
             "strategy": "A_sweep_high_certainty",
             "side": side, "paid_price": paid, "fair_prob": true_prob,
@@ -1269,16 +1289,19 @@ def sweep_signals(debug, market, learned=None):
             "confidence_required": min_prob, "horizon": horizon_bucket(rem),
             "remaining_s": rem, "market_risk": debug.get("market_risk"),
             "forced_learning_trade": False, "sweep": True,
+            "sweep_mode": "last_minute_guaranteed",
             "sweep_buffer_usd": round(buf, 3), "sweep_bps": round(bps, 3),
             "_score": score,
         })
 
     if not candidates:
         debug["sweep_skip"] = debug.get("sweep_skip") or "no_candidate"
-        debug["sweep_best_seen"] = (st.get("best") or {}).get("fair_prob") if (st:=_SWEEP_PEAK.get(ws)) else None
+        st = _SWEEP_PEAK.get(ws) or {}
+        debug["sweep_best_seen"] = (st.get("best") or {}).get("fair_prob")
         return []
+
     best = max(candidates, key=lambda x: x["_score"])
-    # Track best candidate over the window; emit once in decision window (every 5m).
+    # Track best candidate over the window (one automated sweep per 5m window).
     st = _SWEEP_PEAK.get(ws) or {}
     if (not st.get("best")) or best["_score"] >= float(st.get("score", -1e9)):
         st = {"best": best, "score": best["_score"], "best_rem": rem}
@@ -1288,31 +1311,32 @@ def sweep_signals(debug, market, learned=None):
         for k in [k for k in list(_SWEEP_PEAK.keys()) if isinstance(k, int) and k < ws - 900]:
             _SWEEP_PEAK.pop(k, None)
 
-    # No fixed time: emit when we have a 98/99% candidate and we're in the decision
-    # zone, or at late safety point to ensure one trade per window.
     chosen = st.get("best")
     if not chosen:
         return []
-    is_98_99 = float(chosen.get("fair_prob") or 0) >= 0.98
-    is_94_97 = 0.94 <= float(chosen.get("fair_prob") or 0) < 0.98
-    high_price = float(chosen.get("paid_price") or 0) >= 0.96
-    final_minute_lock = rem <= 60 and (float(chosen.get("fair_prob") or 0) >= 0.94 or high_price)
-    if rem > 60:
+
+    chosen_prob = float(chosen.get("fair_prob") or 0)
+    chosen_price = float(chosen.get("paid_price") or 0)
+    is_98_99 = chosen_prob >= 0.98
+    is_94_97 = 0.94 <= chosen_prob < 0.98
+    high_price = chosen_price >= 0.96
+    final_minute_lock = rem <= 60 and (chosen_prob >= 0.94 or high_price)
+
+    # Last-minute Sweep rule:
+    # - 60s..31s: take 98/99% or market-priced 96c+ lockups immediately.
+    # - 30s..8s:  take any 94%+ guaranteed lock (this is the "guaranteed" sweep window).
+    if not final_minute_lock:
         return []
-    if rem > 45 and not ((is_98_99 and rem <= 60) or (high_price and rem <= 75) or final_minute_lock):
-        # allow earlier only for true 98/99% lockups or market-priced 96c+ lockups
+    if rem > 30 and not (is_98_99 or high_price):
+        # 94-97% waits for the late "guaranteed" window (<=30s left) unless it's already 98/99%.
+        debug["sweep_wait"] = f"94_97_wait_late_window rem={rem}s prob={chosen_prob:.3f}"
         return []
-    # for 94-97%, wait for significant expiring time / best seen
-    if is_94_97 and rem > 15 and float(chosen.get("fair_prob") or 0) >= float(best.get("fair_prob") or 0) - 0.001:
-        # still improving/holding near peak; wait a bit
-        pass
-    if rem > 20 and float(chosen.get("fair_prob") or 0) >= float(best.get("fair_prob") or 0) - 0.001 and is_98_99:
-        # if still at peak 98/99%, wait briefly unless late
-        pass
+
     chosen = dict(chosen)
     chosen.pop("_score", None)
     chosen["remaining_s"] = rem
     chosen["horizon"] = horizon_bucket(rem)
+    debug["sweep_selected"] = {"side": chosen.get("side"), "prob": chosen_prob, "rem": rem}
     return [chosen]
 
 
