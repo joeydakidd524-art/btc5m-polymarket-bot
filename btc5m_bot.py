@@ -2390,8 +2390,9 @@ def run_loop(max_windows=None):
     last_whale = 0
     whale_flow = None
     last_learn_refresh = time.time()
-    print("BTC 5m paper bot running DRY (no live orders will be sent). "
-          "Ctrl-C to stop.")
+    live = os.environ.get("POLYMARKET_LIVE_TRADING") == "1"
+    mode = "LIVE (real orders enabled)" if live else "DRY paper (no live orders will be sent)"
+    print(f"BTC 5m bot running {mode}. Ctrl-C to stop.")
     while True:
         if STOP_FILE.exists():
             print("STOP file present — halting.")
@@ -2495,12 +2496,16 @@ def run_loop(max_windows=None):
                     _append_jsonl(LOG_DIR / "paper_trades.jsonl", trade)
                     if sig["strategy"] == "A_projection":
                         a_trades[market["slug"]] = trade
-                    send_order({"marketSlug": market["slug"], "side": sig["side"],
+                    order_result = send_order({"marketSlug": market["slug"], "side": sig["side"],
                                 "paid_price": sig["paid_price"],
                                 "contracts": sig["contracts"],
                                 "strategy": sig.get("strategy"),
                                 "window_start": start})
-                    print(f"PAPER {sig['strategy']} {sig['side']} "
+                    live_tag = "LIVE" if os.environ.get("POLYMARKET_LIVE_TRADING") == "1" else "PAPER"
+                    dry = order_result.get("dry", True) if isinstance(order_result, dict) else True
+                    if live_tag == "LIVE" and dry:
+                        live_tag = "LIVE-BLOCKED"
+                    print(f"{live_tag} {sig['strategy']} {sig['side']} "
                           f"paid={sig['paid_price']:.2f} fair={sig['fair_prob']:.2f} "
                           f"contracts={sig['contracts']:.2f} stake=${sig['gross_stake']:.2f}", flush=True)
                 # Record verdict: when a confident A trade exists, or at window close.
