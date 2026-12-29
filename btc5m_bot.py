@@ -869,12 +869,14 @@ def send_order(order, client=None, log_path=None):
             record["order_state"] = o.get("state")
             record["cum_quantity"] = o.get("cumQuantity")
             record["avg_px"] = ((o.get("avgPx") or {}).get("value"))
-            if o.get("state") == "ORDER_STATE_EXPIRED" and not float(o.get("cumQuantity") or 0):
+            if str(o.get("state", "")).upper() == "ORDER_STATE_EXPIRED" and float(o.get("cumQuantity") or 0) == 0:
                 record["fill_note"] = "expired_unfilled_ioc"
-    except Exception:
-        pass
+            elif float(o.get("cumQuantity") or 0) > 0:
+                record["fill_note"] = "filled"
+    except Exception as e:
+        record["status_check_error"] = type(e).__name__
     _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
-    return resp
+    return {**(resp or {}), "dry": False, "order_id": resp.get("id"), "order_state": record.get("order_state"), "fill_note": record.get("fill_note")}
 
 
 # ---- persistence / logging ----
@@ -2703,11 +2705,18 @@ def run_loop(max_windows=None):
                                 "window_start": start})
                     live_tag = "LIVE" if os.environ.get("POLYMARKET_LIVE_TRADING") == "1" else "PAPER"
                     dry = order_result.get("dry", True) if isinstance(order_result, dict) else True
-                    if live_tag == "LIVE" and dry:
+                    blocked = bool(order_result.get("blocked")) if isinstance(order_result, dict) else False
+                    fill_note = order_result.get("fill_note") if isinstance(order_result, dict) else None
+                    if live_tag == "LIVE" and (dry or blocked):
                         live_tag = "LIVE-BLOCKED"
+                    suffix = ""
+                    if fill_note:
+                        suffix = f" [{fill_note}]"
+                    elif blocked:
+                        suffix = f" [blocked: {order_result.get('blocked')}]"
                     print(f"{live_tag} {sig['strategy']} {sig['side']} "
                           f"paid={sig['paid_price']:.2f} fair={sig['fair_prob']:.2f} "
-                          f"contracts={sig['contracts']:.2f} stake=${sig['gross_stake']:.2f}", flush=True)
+                          f"contracts={sig['contracts']:.2f} stake=${sig['gross_stake']:.2f}{suffix}", flush=True)
                 # Record verdict: when a confident A trade exists, or at window close.
                 rem = debug.get("remaining_s", 999)
                 if market["slug"] not in verdicts_done and debug.get("priceToBeat") is not None:
