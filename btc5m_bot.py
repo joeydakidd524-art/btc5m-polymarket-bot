@@ -814,11 +814,12 @@ def send_order(order, client=None, log_path=None):
     # Best-line execution: fetch fresh BBO, cross the ask for IOC fill,
     # but cap overpayment. Sweep gets slightly more room (high certainty).
     is_sweep = (order.get("strategy") == "A_sweep_high_certainty") or bool(order.get("sweep"))
-    base_slip = float(os.environ.get("POLYMARKET_LIVE_SLIPPAGE", "0.02"))
-    max_slip = float(os.environ.get("POLYMARKET_LIVE_MAX_SLIPPAGE", "0.08" if is_sweep else "0.05"))
+    base_slip = float(os.environ.get("POLYMARKET_LIVE_SLIPPAGE", "0.03"))
+    max_slip = float(os.environ.get("POLYMARKET_LIVE_MAX_SLIPPAGE", "0.10" if is_sweep else "0.08"))
     paid = float(order["paid_price"])
     limit_paid = min(0.99, max(0.01, paid + base_slip))
     bbo_source = None
+    side_ask = None
     try:
         bid, ask = fetch_bbo(order["marketSlug"])  # YES bid/ask
         bbo_source = "bbo"
@@ -827,56 +828,91 @@ def send_order(order, client=None, log_path=None):
             bbo_source = "fallback"
         if order["side"] == "YES" and ask is not None:
             side_ask = ask
-            # Cross ask for IOC fill at best available line; never exceed cap.
-            limit_paid = min(0.99, max(side_ask, paid), paid + max_slip)
+            # Cross ask for IOC fill at best available line; add 1c buffer.
+            limit_paid = min(0.99, max(side_ask + 0.01, paid), paid + max_slip)
             record["side_ask"] = side_ask
         elif order["side"] == "NO" and bid is not None:
             side_ask = 1.0 - bid  # cost to buy NO
-            limit_paid = min(0.99, max(side_ask, paid), paid + max_slip)
+            limit_paid = min(0.99, max(side_ask + 0.01, paid), paid + max_slip)
             record["side_ask"] = side_ask
         record["fresh_bbo"] = {"bid_yes": bid, "ask_yes": ask, "source": bbo_source}
     except Exception as e:
         record["bbo_lookup_error"] = type(e).__name__
     # Final safety: keep limit sane
     limit_paid = round(min(0.99, max(0.01, limit_paid)), 4)
-    sdk_order = {
-        "marketSlug": order["marketSlug"],
-        "intent": ("ORDER_INTENT_BUY_LONG" if order["side"] == "YES"
-                   else "ORDER_INTENT_BUY_SHORT"),
-        "type": "ORDER_TYPE_LIMIT",
-        "price": {"value": f"{yes_price_for(order['side'], limit_paid):.4f}",
-                  "currency": "USD"},
-        "quantity": order["contracts"],
-        "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
-        "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
-        "clientOrderId": client_order_id,
-    }
-    record["limit_paid_with_slippage"] = limit_paid
+
+    def _place_once(limit_paid_local, cid):
+        sdk = {
+            "marketSlug": order["marketSlug"],
+            "intent": ("ORDER_INTENT_BUY_LONG" if order["side"] == "YES"
+                       else "ORDER_INTENT_BUY_SHORT"),
+            "type": "ORDER_TYPE_LIMIT",
+            "price": {"value": f"{yes_price_for(order['side'], limit_paid_local):.4f}",
+                      "currency": "USD"},
+            "quantity": order["contracts"],
+            "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+            "clientOrderId": cid,
+        }
+        t0 = time.time()
+        client.orders.preview({"request": sdk})
+        resp = client.orders.create(sdk)
+        out = {
+            "dry": False,
+            "order_id": resp.get("id"),
+            "latency_ms": int((time.time() - t0) * 1000),
+            "quantity_sent": order["contracts"],
+            "limit_paid_with_slippage": limit_paid_local,
+        }
+        try:
+            oid = resp.get("id")
+            if oid:
+                status = client.get(f"/v1/order/{oid}", authenticated=True)
+                o = (status or {}).get("order") or {}
+                out["order_state"] = o.get("state")
+                out["cum_quantity"] = o.get("cumQuantity")
+                out["avg_px"] = ((o.get("avgPx") or {}).get("value"))
+                if str(o.get("state", "")).upper() == "ORDER_STATE_EXPIRED" and float(o.get("cumQuantity") or 0) == 0:
+                    out["fill_note"] = "expired_unfilled_ioc"
+                elif float(o.get("cumQuantity") or 0) > 0:
+                    out["fill_note"] = "filled"
+        except Exception as e:
+            out["status_check_error"] = type(e).__name__
+        return resp, out
+
+    resp, out = _place_once(limit_paid, client_order_id)
+    record.update(out)
     record["max_slippage"] = max_slip
-    t0 = time.time()
-    client.orders.preview({"request": sdk_order})  # preview before create
-    resp = client.orders.create(sdk_order)
-    record["dry"] = False
-    record["order_id"] = resp.get("id")
-    record["latency_ms"] = int((time.time() - t0) * 1000)
-    record["quantity_sent"] = order["contracts"]
-    # Check actual fill status (IOC orders may expire unfilled).
-    try:
-        oid = resp.get("id")
-        if oid:
-            status = client.get(f"/v1/order/{oid}", authenticated=True)
-            o = (status or {}).get("order") or {}
-            record["order_state"] = o.get("state")
-            record["cum_quantity"] = o.get("cumQuantity")
-            record["avg_px"] = ((o.get("avgPx") or {}).get("value"))
-            if str(o.get("state", "")).upper() == "ORDER_STATE_EXPIRED" and float(o.get("cumQuantity") or 0) == 0:
-                record["fill_note"] = "expired_unfilled_ioc"
-            elif float(o.get("cumQuantity") or 0) > 0:
-                record["fill_note"] = "filled"
-    except Exception as e:
-        record["status_check_error"] = type(e).__name__
+
+    # One retry if IOC expired unfilled: refetch BBO and cross harder (within cap).
+    if record.get("fill_note") == "expired_unfilled_ioc":
+        try:
+            bid2, ask2 = fetch_bbo(order["marketSlug"])
+            if order["side"] == "YES" and ask2 is not None:
+                retry_limit = min(0.99, max(ask2 + 0.02, limit_paid + 0.01), paid + max_slip)
+            elif order["side"] == "NO" and bid2 is not None:
+                side_ask2 = 1.0 - bid2
+                retry_limit = min(0.99, max(side_ask2 + 0.02, limit_paid + 0.01), paid + max_slip)
+            else:
+                retry_limit = min(0.99, limit_paid + 0.01, paid + max_slip)
+            retry_limit = round(retry_limit, 4)
+            if retry_limit > limit_paid:
+                resp2, out2 = _place_once(retry_limit, (client_order_id + "-r2")[:120])
+                out2["retry_of"] = record.get("order_id")
+                out2["retry_limit_paid"] = retry_limit
+                record["retry"] = out2
+                # prefer filled retry result as top-level status
+                if out2.get("fill_note") == "filled" or (record.get("fill_note") != "filled" and out2.get("order_id")):
+                    record["final_order_id"] = out2.get("order_id")
+                    record["final_fill_note"] = out2.get("fill_note")
+                    record["order_state"] = out2.get("order_state") or record.get("order_state")
+                    record["fill_note"] = out2.get("fill_note") or record.get("fill_note")
+                    resp = resp2
+        except Exception as e:
+            record["retry_error"] = type(e).__name__
+
     _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
-    return {**(resp or {}), "dry": False, "order_id": resp.get("id"), "order_state": record.get("order_state"), "fill_note": record.get("fill_note")}
+    return {**(resp or {}), "dry": False, "order_id": record.get("final_order_id") or record.get("order_id"), "order_state": record.get("order_state"), "fill_note": record.get("fill_note")}
 
 
 # ---- persistence / logging ----
