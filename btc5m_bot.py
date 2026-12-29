@@ -1194,7 +1194,10 @@ def sweep_signals(debug, market, learned=None):
             continue
         min_prob = min(0.9995, SWEEP_MIN_TRUE_PROB + extra_prob)
         # 94-99% targets: prefer 98/99%, but allow 94%+ with significant expiry buffer.
-        if true_prob < min_prob:
+        # Price-implied high-certainty path: market already prices 96-99c and BRTI is far past PTB.
+        market_implied = paid >= 0.96 and rem <= 75
+        effective_min_prob = min_prob if not market_implied else min(min_prob, 0.93)
+        if true_prob < effective_min_prob:
             continue
         # Must be significantly on correct side of PTB and near expiry line.
         if bps < (SWEEP_MIN_BUFFER_BPS + (1.0 if extra_buf else 0.0)):
@@ -1209,8 +1212,8 @@ def sweep_signals(debug, market, learned=None):
                 continue
             if tap is not None and tap > 0.30:
                 continue
-        # significant expiring time for 94-97% entries
-        if true_prob < 0.98 and rem > 60:
+        # significant expiring time for 94-97% entries (unless market already prices 96c+)
+        if true_prob < 0.98 and rem > 60 and not (paid >= 0.96 and rem <= 75):
             continue
         if paid < 0.85:
             continue
@@ -1263,10 +1266,11 @@ def sweep_signals(debug, market, learned=None):
         return []
     is_98_99 = float(chosen.get("fair_prob") or 0) >= 0.98
     is_94_97 = 0.94 <= float(chosen.get("fair_prob") or 0) < 0.98
-    if rem > 45 and not (is_98_99 and rem <= 60):
-        # allow earlier only for true 98/99% lockups
+    high_price = float(chosen.get("paid_price") or 0) >= 0.96
+    if rem > 45 and not ((is_98_99 and rem <= 60) or (high_price and rem <= 75)):
+        # allow earlier only for true 98/99% lockups or market-priced 96c+ lockups
         return []
-    if is_94_97 and rem > 45:
+    if is_94_97 and rem > 45 and not (high_price and rem <= 75):
         return []
     # for 94-97%, wait for significant expiring time / best seen
     if is_94_97 and rem > 15 and float(chosen.get("fair_prob") or 0) >= float(best.get("fair_prob") or 0) - 0.001:
@@ -1400,6 +1404,7 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             return True
 
         picked = False
+        loss_patterns = (learned or {}).get("loss_patterns") or {}
         for side, fair, paid in sides:
             edge = fair - paid
             agree = True if proj.get("recon_used") else \
@@ -1408,6 +1413,16 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                     and agree and paid <= 0.85):
                 continue
             local_req = req
+            # Self-correct from actual losses: tighten when this bucket has repeated losses.
+            h = horizon_bucket(remaining)
+            for key in (f"confident:{h}:{side}", f"A_projection:{h}:{side}"):
+                lp = loss_patterns.get(key) or {}
+                n = int(lp.get("n") or 0)
+                pnl = float(lp.get("pnl") or 0.0)
+                if n >= 2 and pnl < 0:
+                    local_req = max(local_req, req + min(0.12, 0.03 * n))
+                if n >= 4 and pnl < 0:
+                    local_req = max(local_req, req + 0.15)
             tap = time_above_ptb_frac
             if tap is not None and remaining <= 240:
                 if side == "YES":
