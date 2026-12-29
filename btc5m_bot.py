@@ -1134,40 +1134,58 @@ def send_order(order, client=None, log_path=None):
     record.update(out)
     record["max_slippage"] = max_slip
 
-    # One retry if IOC expired unfilled: refetch BBO and cross harder (within cap).
+    # Unlimited re-entry/retry attempts while IOC expires unfilled (within price cap/time).
     if record.get("fill_note") == "expired_unfilled_ioc":
-        try:
-            bid2 = ask2 = None
+        retries = []
+        attempt = 0
+        current_limit = limit_paid
+        max_attempts = int(os.environ.get("POLYMARKET_LIVE_MAX_RETRIES", "20"))
+        while record.get("fill_note") == "expired_unfilled_ioc" and attempt < max_attempts:
+            attempt += 1
             try:
-                bid2, ask2 = fetch_bbo(order["marketSlug"])
-            except Exception as e:
-                record["retry_bbo_error"] = type(e).__name__
-            spread2 = (ask2 - bid2) if (bid2 is not None and ask2 is not None) else None
-            retry_buf = 0.06 + ((spread2 or 0.0) * 0.8)
-            retry_buf = min(0.15, max(0.06, retry_buf))
-            if order["side"] == "YES" and ask2 is not None:
-                retry_limit = min(0.99, max(ask2 + retry_buf, limit_paid + 0.03), paid + max_slip)
-            elif order["side"] == "NO" and bid2 is not None:
-                side_ask2 = 1.0 - bid2
-                retry_limit = min(0.99, max(side_ask2 + retry_buf, limit_paid + 0.03), paid + max_slip)
-            else:
-                # No BBO available: push harder toward max slippage cap.
-                retry_limit = min(0.99, max(limit_paid + 0.05, paid + max_slip))
-            retry_limit = round(math.ceil(retry_limit * 100) / 100.0, 2)
-            if retry_limit > limit_paid:
-                resp2, out2 = _place_once(retry_limit, (client_order_id + "-r2")[:120])
+                bid2 = ask2 = None
+                try:
+                    bid2, ask2 = fetch_bbo(order["marketSlug"])
+                except Exception as e:
+                    record["retry_bbo_error"] = type(e).__name__
+                spread2 = (ask2 - bid2) if (bid2 is not None and ask2 is not None) else None
+                retry_buf = 0.04 + ((spread2 or 0.0) * 0.6) + (attempt * 0.01)
+                retry_buf = min(0.20, max(0.04, retry_buf))
+                if order["side"] == "YES" and ask2 is not None:
+                    retry_limit = min(0.99, max(ask2 + retry_buf, current_limit + 0.02), paid + max_slip)
+                elif order["side"] == "NO" and bid2 is not None:
+                    side_ask2 = 1.0 - bid2
+                    retry_limit = min(0.99, max(side_ask2 + retry_buf, current_limit + 0.02), paid + max_slip)
+                else:
+                    retry_limit = min(0.99, max(current_limit + 0.03, paid + min(max_slip, 0.05 + attempt * 0.02)))
+                retry_limit = round(math.ceil(retry_limit * 100) / 100.0, 2)
+                if retry_limit <= current_limit and retry_limit >= (paid + max_slip):
+                    break
+                resp2, out2 = _place_once(retry_limit, (client_order_id + f"-r{attempt+1}")[:120])
                 out2["retry_of"] = record.get("order_id")
                 out2["retry_limit_paid"] = retry_limit
-                record["retry"] = out2
-                # prefer filled retry result as top-level status
+                out2["attempt"] = attempt
+                retries.append(out2)
+                current_limit = retry_limit
                 if out2.get("fill_note") == "filled" or (record.get("fill_note") != "filled" and out2.get("order_id")):
                     record["final_order_id"] = out2.get("order_id")
                     record["final_fill_note"] = out2.get("fill_note")
                     record["order_state"] = out2.get("order_state") or record.get("order_state")
                     record["fill_note"] = out2.get("fill_note") or record.get("fill_note")
                     resp = resp2
-        except Exception as e:
-            record["retry_error"] = type(e).__name__
+                if record.get("fill_note") == "filled":
+                    break
+                if retry_limit >= round(min(0.99, paid + max_slip), 2):
+                    # At cap; one more attempt at cap then stop.
+                    if attempt >= 2:
+                        break
+                time.sleep(0.25)
+            except Exception as e:
+                record["retry_error"] = type(e).__name__
+                break
+        if retries:
+            record["retries"] = retries
+            record["retry_count"] = len(retries)
 
     _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
     return {**(resp or {}), "dry": False, "order_id": record.get("final_order_id") or record.get("order_id"), "order_state": record.get("order_state"), "fill_note": record.get("fill_note")}
