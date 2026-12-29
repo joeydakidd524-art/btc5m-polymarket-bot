@@ -2513,12 +2513,14 @@ def kill_switch_reason():
     if m["drawdown_breached"]:
         reasons.append(f"drawdown {m['max_drawdown_pct']:.2f}% exceeded {abs(MAX_DRAWDOWN_PCT):.2f}%")
     if reasons:
-        try:
-            STOP_FILE.touch(exist_ok=True)
-        except Exception:
-            pass
-        return {"triggered": True, "reason": "; ".join(reasons), "metrics": m}
-    return {"triggered": False, "reason": None, "metrics": m}
+        # Only auto-halt when explicitly enabled; default is manual-stop-only.
+        if os.environ.get("KILL_SWITCH_AUTO_HALT", "0") == "1":
+            try:
+                STOP_FILE.touch(exist_ok=True)
+            except Exception:
+                pass
+        return {"triggered": True, "reason": "; ".join(reasons), "metrics": m, "auto_halt": os.environ.get("KILL_SWITCH_AUTO_HALT", "0") == "1"}
+    return {"triggered": False, "reason": None, "metrics": m, "auto_halt": os.environ.get("KILL_SWITCH_AUTO_HALT", "0") == "1"}
 
 def run_loop(max_windows=None):
     LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -2550,12 +2552,19 @@ def run_loop(max_windows=None):
     print(f"BTC 5m bot running {mode}. Ctrl-C to stop.")
     while True:
         if STOP_FILE.exists():
-            print("STOP file present — halting.")
+            print("STOP file present — halting (manual stop).")
             return
         ks = kill_switch_reason()
         if ks.get("triggered"):
-            print(f"KILL SWITCH: {ks['reason']} — halting.", flush=True)
-            return
+            if os.environ.get("KILL_SWITCH_AUTO_HALT", "0") == "1":
+                print(f"KILL SWITCH: {ks['reason']} — halting.", flush=True)
+                return
+            else:
+                # Manual-stop-only mode: warn but keep trading.
+                now = time.time()
+                if now - float(globals().get('_last_ks_warn', 0) or 0) > 300:
+                    print(f"KILL SWITCH WARNING (no auto-halt): {ks['reason']}", flush=True)
+                    globals()['_last_ks_warn'] = now
         # Periodic safety-net refresh (automated self-learning stays fresh even if
         # a resolution was missed or code/schema changed).
         if time.time() - last_learn_refresh >= 1800:
