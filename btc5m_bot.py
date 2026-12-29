@@ -75,18 +75,18 @@ TARGET_PROFIT_MIN = 0.50        # learned sizing bounds; $5 / 100-contract caps 
 TARGET_PROFIT_MAX = 2.00
 
 # High-certainty "sweep / loose change" lane (separate from Strategy A $1-target).
-# Targets 98-99% near-expiry positions; one trade per 5m window when possible.
+# Targets 94-99% near-expiry positions; one trade per 5m window when possible.
 SWEEP_ENABLED = os.environ.get("SWEEP_ENABLED", "1") == "1"
 SWEEP_MAX_STAKE_USD = float(os.environ.get("SWEEP_MAX_STAKE_USD", "1.00"))
 SWEEP_MAX_PRICE = float(os.environ.get("SWEEP_MAX_PRICE", "0.995"))
-SWEEP_MIN_TRUE_PROB = float(os.environ.get("SWEEP_MIN_TRUE_PROB", "0.98"))
+SWEEP_MIN_TRUE_PROB = float(os.environ.get("SWEEP_MIN_TRUE_PROB", "0.94"))
 SWEEP_MIN_NET_PROFIT_PER_CONTRACT = float(os.environ.get("SWEEP_MIN_NET_PROFIT_PER_CONTRACT", "0.001"))
 SWEEP_MAX_SPREAD = float(os.environ.get("SWEEP_MAX_SPREAD", "0.03"))
 SWEEP_MIN_REMAINING_S = int(os.environ.get("SWEEP_MIN_REMAINING_S", "8"))
 SWEEP_MAX_REMAINING_S = int(os.environ.get("SWEEP_MAX_REMAINING_S", "120"))
-SWEEP_BUFFER_SIGMA = float(os.environ.get("SWEEP_BUFFER_SIGMA", "2.5"))
-SWEEP_BUFFER_USD = float(os.environ.get("SWEEP_BUFFER_USD", "12.0"))
-SWEEP_MIN_BUFFER_BPS = float(os.environ.get("SWEEP_MIN_BUFFER_BPS", "5.0"))  # distance vs PTB in bps
+SWEEP_BUFFER_SIGMA = float(os.environ.get("SWEEP_BUFFER_SIGMA", "2.0"))
+SWEEP_BUFFER_USD = float(os.environ.get("SWEEP_BUFFER_USD", "8.0"))
+SWEEP_MIN_BUFFER_BPS = float(os.environ.get("SWEEP_MIN_BUFFER_BPS", "3.0"))  # distance vs PTB in bps
 _SWEEP_PEAK = {}  # window_start -> best candidate
 
 # Learning probe: when A confidence gate blocks, take a tiny model-direction
@@ -1181,24 +1181,26 @@ def sweep_signals(debug, market, learned=None):
         if paid is None or paid <= 0 or paid > SWEEP_MAX_PRICE:
             continue
         min_prob = min(0.9995, SWEEP_MIN_TRUE_PROB + extra_prob)
-        # "98/99% positions": primary target. Allow 97%+ only very late if needed.
+        # 94-99% targets: prefer 98/99%, but allow 94%+ with significant expiry buffer.
         if true_prob < min_prob:
-            if not (rem <= 20 and true_prob >= max(0.97, min_prob - 0.01)):
-                continue
+            continue
         # Must be significantly on correct side of PTB and near expiry line.
         if bps < (SWEEP_MIN_BUFFER_BPS + (1.0 if extra_buf else 0.0)):
             continue
         if side == "YES":
-            if diff < buf or cur < ptb + max(4.0, sigma_v * 0.35):
+            if diff < buf or cur < ptb + max(3.0, sigma_v * 0.25):
                 continue
-            if tap is not None and tap < 0.80:
+            if tap is not None and tap < 0.75:
                 continue
         else:
-            if diff > -buf or cur > ptb - max(4.0, sigma_v * 0.35):
+            if diff > -buf or cur > ptb - max(3.0, sigma_v * 0.25):
                 continue
-            if tap is not None and tap > 0.20:
+            if tap is not None and tap > 0.25:
                 continue
-        if paid < 0.90:
+        # significant expiring time for 94-97% entries
+        if true_prob < 0.98 and rem > 45:
+            continue
+        if paid < 0.85:
             continue
         sized = size_for_fixed_stake(paid, theta, SWEEP_MAX_STAKE_USD)
         if not sized:
@@ -1245,14 +1247,19 @@ def sweep_signals(debug, market, learned=None):
     if not chosen:
         return []
     is_98_99 = float(chosen.get("fair_prob") or 0) >= 0.98
+    is_94_97 = 0.94 <= float(chosen.get("fair_prob") or 0) < 0.98
     if rem > 35 and not (is_98_99 and rem <= 60):
         # allow earlier only for true 98/99% lockups
         return []
+    if is_94_97 and rem > 35:
+        return []
+    # for 94-97%, wait for significant expiring time / best seen
+    if is_94_97 and rem > 15 and float(chosen.get("fair_prob") or 0) >= float(best.get("fair_prob") or 0) - 0.001:
+        # still improving/holding near peak; wait a bit
+        pass
     if rem > 20 and float(chosen.get("fair_prob") or 0) >= float(best.get("fair_prob") or 0) - 0.001 and is_98_99:
         # if still at peak 98/99%, wait briefly unless late
         pass
-    if rem > 20 and not is_98_99:
-        return []
     chosen = dict(chosen)
     chosen.pop("_score", None)
     chosen["remaining_s"] = rem
