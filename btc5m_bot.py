@@ -1148,7 +1148,9 @@ def sweep_signals(debug, market, learned=None):
     if ptb is None or fair_up is None or diff is None or cur is None:
         debug["sweep_skip"] = "missing_data"
         return []
-    if debug.get("market_risk") == "high" or debug.get("cascade_risk") == "high":
+    final_minute_window = rem <= 60
+    strong_94 = (max(fair_up, 1.0 - fair_up) >= 0.94) or ((ask_yes is not None and ask_yes >= 0.94) or (bid_yes is not None and (1.0 - bid_yes) >= 0.94))
+    if (debug.get("market_risk") == "high" or debug.get("cascade_risk") == "high") and not (final_minute_window and strong_94):
         debug["sweep_skip"] = "high_risk"
         return []
     theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
@@ -1195,30 +1197,38 @@ def sweep_signals(debug, market, learned=None):
         if paid is None or paid <= 0 or paid > SWEEP_MAX_PRICE:
             continue
         min_prob = min(0.9995, SWEEP_MIN_TRUE_PROB + extra_prob)
+        final_minute_lock = (rem <= 60 and (true_prob >= 0.94 or paid >= 0.94))
         # 94-99% targets: prefer 98/99%, but allow 94%+ with significant expiry buffer.
         # Price-implied high-certainty path: market already prices 96-99c and BRTI is far past PTB.
         market_implied = paid >= 0.96 and rem <= 75
         effective_min_prob = min_prob if not market_implied else min(min_prob, 0.93)
-        if true_prob < effective_min_prob:
+        if true_prob < effective_min_prob and not final_minute_lock:
             continue
         # Must be significantly on correct side of PTB and near expiry line.
-        if bps < (SWEEP_MIN_BUFFER_BPS + (1.0 if extra_buf else 0.0)):
-            continue
-        if side == "YES":
-            if diff < buf or cur < ptb + max(3.0, sigma_v * 0.25):
+        if not final_minute_lock:
+            if bps < (SWEEP_MIN_BUFFER_BPS + (1.0 if extra_buf else 0.0)):
                 continue
-            if tap is not None and tap < 0.70:
+            if side == "YES":
+                if diff < buf or cur < ptb + max(3.0, sigma_v * 0.25):
+                    continue
+                if tap is not None and tap < 0.70:
+                    continue
+            else:
+                if diff > -buf or cur > ptb - max(3.0, sigma_v * 0.25):
+                    continue
+                if tap is not None and tap > 0.30:
+                    continue
+            # significant expiring time for 94-97% entries (unless market already prices 96c+)
+            if true_prob < 0.98 and rem > 60 and not (paid >= 0.96 and rem <= 75):
+                continue
+            if paid < 0.85:
                 continue
         else:
-            if diff > -buf or cur > ptb - max(3.0, sigma_v * 0.25):
+            # Final-minute 94%+ lock: only require correct side of PTB.
+            if side == "YES" and cur < ptb:
                 continue
-            if tap is not None and tap > 0.30:
+            if side == "NO" and cur > ptb:
                 continue
-        # significant expiring time for 94-97% entries (unless market already prices 96c+)
-        if true_prob < 0.98 and rem > 60 and not (paid >= 0.96 and rem <= 75):
-            continue
-        if paid < 0.85:
-            continue
         sized = size_for_fixed_stake(paid, theta, SWEEP_MAX_STAKE_USD)
         if not sized:
             continue
@@ -1227,7 +1237,7 @@ def sweep_signals(debug, market, learned=None):
             continue
         p_conservative = max(0.0, min(1.0, true_prob - 0.003))
         expected_net = round(contracts * (p_conservative * net_profit_pc - (1.0 - p_conservative) * (paid + fee_per_contract(paid, theta, rebate=True))), 4)
-        if expected_net <= 0:
+        if expected_net <= 0 and not final_minute_lock:
             debug["sweep_skip"] = "ev_not_positive"
             continue
         score = (true_prob * 1000) + (bps * 0.1) + (net_profit_pc * 10) - (paid * 2)
@@ -1269,10 +1279,11 @@ def sweep_signals(debug, market, learned=None):
     is_98_99 = float(chosen.get("fair_prob") or 0) >= 0.98
     is_94_97 = 0.94 <= float(chosen.get("fair_prob") or 0) < 0.98
     high_price = float(chosen.get("paid_price") or 0) >= 0.96
-    if rem > 45 and not ((is_98_99 and rem <= 60) or (high_price and rem <= 75)):
-        # allow earlier only for true 98/99% lockups or market-priced 96c+ lockups
+    final_minute_lock = rem <= 60 and (float(chosen.get("fair_prob") or 0) >= 0.94 or high_price)
+    if rem > 60:
         return []
-    if is_94_97 and rem > 45 and not (high_price and rem <= 75):
+    if rem > 45 and not ((is_98_99 and rem <= 60) or (high_price and rem <= 75) or final_minute_lock):
+        # allow earlier only for true 98/99% lockups or market-priced 96c+ lockups
         return []
     # for 94-97%, wait for significant expiring time / best seen
     if is_94_97 and rem > 15 and float(chosen.get("fair_prob") or 0) >= float(best.get("fair_prob") or 0) - 0.001:
