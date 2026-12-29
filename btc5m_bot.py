@@ -65,14 +65,16 @@ MAX_DAILY_LOSS_USD = float(os.environ.get("MAX_DAILY_LOSS_USD", "10"))
 MAX_DRAWDOWN_PCT = float(os.environ.get("MAX_DRAWDOWN_PCT", "10"))  # % of bankroll peak
 
 # ---- enforced parameter table (change here, nowhere else) ----
-TARGET_PROFIT = 1.00            # USD profit targeted per winning trade
-MAX_STAKE_PER_WINDOW = 5.00     # USD max gross stake (price*qty + gross fee)
+TARGET_PROFIT = 1.00            # legacy reference (A now sizes by risk budget)
+MAX_STAKE_PER_WINDOW = 5.00     # USD max gross stake per trade/window (hard cap)
 MAX_CONTRACTS = 100.0
 MIN_EDGE = 0.08                 # baseline edge floor (learning may tune within hard bounds)
 MIN_EDGE_HARD_FLOOR = 0.05      # learning can never go below 5c edge after fees
 MIN_EDGE_HARD_CEIL = 0.10       # ...or above 10c
-TARGET_PROFIT_MIN = 0.50        # learned sizing bounds; $5 / 100-contract caps never change
+TARGET_PROFIT_MIN = 0.50        # legacy learned bounds (not used as hard target)
 TARGET_PROFIT_MAX = 2.00
+A_MIN_STAKE_USD = float(os.environ.get("A_MIN_STAKE_USD", "1.00"))
+A_MAX_STAKE_USD = float(os.environ.get("A_MAX_STAKE_USD", str(MAX_STAKE_PER_WINDOW)))
 
 # High-certainty "sweep / loose change" lane (separate from Strategy A $1-target).
 # Targets 94-99% near-expiry positions; one trade per 5m window when possible.
@@ -1386,16 +1388,24 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 if stake <= 0 or stake > MAX_STAKE_PER_WINDOW:
                     return False
                 sized = (contracts, stake)
+                planned_stake = stake
             else:
-                sized = size_for_target(paid, theta, target_usd=target_usd)
+                # Dynamic risk sizing: no $1 cap. Bot sizes by confidence/edge up to $5/trade.
+                conf_surplus = max(0.0, conf - req)
+                edge_surplus = max(0.0, edge - edge_floor)
+                strength = min(1.0, (conf_surplus / 0.20) * 0.6 + min(1.0, edge_surplus / 0.10) * 0.4)
+                planned_stake = A_MIN_STAKE_USD + (A_MAX_STAKE_USD - A_MIN_STAKE_USD) * strength
+                planned_stake = min(MAX_STAKE_PER_WINDOW, max(A_MIN_STAKE_USD, planned_stake))
+                sized = size_for_fixed_stake(paid, theta, planned_stake)
                 if not sized:
                     return False
-            contracts, stake = sized
+                contracts, stake, net_profit_pc = sized
             signals.append({
                 "strategy": "A_projection", "side": side,
                 "paid_price": paid, "fair_prob": fair, "edge": edge,
                 "contracts": contracts, "gross_stake": stake,
-                "theta_gross": theta, "target_profit_usd": target_usd,
+                "theta_gross": theta, "target_profit_usd": None,
+                "planned_stake_usd": round(planned_stake, 2),
                 "confidence": conf, "confidence_required": req,
                 "horizon": horizon_bucket(remaining),
                 "remaining_s": remaining,
