@@ -2167,7 +2167,16 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                     candidates.append(("NO", 1.0 - float(fair_up), 1.0 - float(bid_yes)))
                 # pick best side for consistency, but avoid obvious bad entries
                 # block near-zero-edge/weak entries that create dumb losses
-                candidates = [c for c in candidates if c[1] >= 0.60 and (c[1] - c[2]) >= 0.02 and c[2] <= 0.95]
+                # Price-tiered edge: higher prices need more edge for acceptable risk/reward
+                # p <= 0.50: min edge 0.02; 0.51-0.70: min edge 0.05; 0.71-0.95: min edge 0.10
+                def _min_edge(paid):
+                    if paid <= 0.50:
+                        return 0.02
+                    elif paid <= 0.70:
+                        return 0.05
+                    else:
+                        return 0.10
+                candidates = [c for c in candidates if c[1] >= 0.60 and (c[1] - c[2]) >= _min_edge(c[2]) and c[2] <= 0.95]
                 if candidates:
                     side, true_prob, paid = max(candidates, key=lambda x: (x[1] - x[2], x[1]))
                     theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
