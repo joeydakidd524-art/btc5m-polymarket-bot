@@ -2502,9 +2502,9 @@ def required_confidence(remaining_s, learned, regime=None):
     elif r >= 90:     # mid window
         base = 0.76
     elif r >= 45:     # late mid
-        base = 0.72
+        base = 0.77
     else:             # final minute
-        base = 0.66
+        base = 0.70
 
     # Maturity lowers the bar slightly only after real evidence, but never much for early entries.
     maturity_bonus = clamp((profiles - CONFIDENCE_MIN_SAMPLES) / 500.0, 0.0, 1.0) * 0.05
@@ -2574,6 +2574,9 @@ def required_confidence(remaining_s, learned, regime=None):
     # Extra caution for expensive early entries (common loss pattern).
     if r >= 150:
         horizon_adj += 0.02
+    # Late reversal guard (learned from real losses): mid/late windows can flip.
+    if 45 <= r < 150:
+        horizon_adj += 0.03
 
     return round(clamp(base + regime_adj + horizon_adj - maturity_bonus, 0.60, 0.94), 4)
 
