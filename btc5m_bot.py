@@ -2155,6 +2155,10 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             remaining = debug.get("remaining_s")
             conf = debug.get("confidence")
             req = debug.get("confidence_required")
+            # Avoid late end-of-window reversal gambles; let sweep handle true late locks.
+            if remaining is not None and float(remaining) <= 90:
+                debug["forced_trade_skip"] = "late_window_reversal_risk"
+                return signals, debug
             if fair_up is not None and remaining is not None and (ask_yes is not None or bid_yes is not None):
                 candidates = []
                 if ask_yes is not None:
