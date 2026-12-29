@@ -182,6 +182,8 @@
   <div class="inner" id="whaleInner">
   <p class="note" id="whaleNote">Watching recent BTC spot trades and order book pressure.</p>
   <p class="note">External context only (Binance spot/futures). It can help explain sharp 5-minute wicks, but it does <b>not</b> change the Polymarket/BRTI trading signal.</p>
+  <canvas id="whaleFlowChart" height="140" style="width:100%;height:140px;display:block;margin:10px 0 6px;border-radius:10px;background:#0b0f16;border:1px solid #1f2738"></canvas>
+  <p class="note" id="whaleFlowChartNote" style="margin-top:-2px">Live flow chart: green=buy %, red=sell %, white=net flow (scaled).</p>
   <div class="grid" id="whaleStats">
     <div class="stat"><div class="k">Buy flow</div><div class="v" id="whaleBuy">—</div></div>
     <div class="stat"><div class="k">Sell flow</div><div class="v" id="whaleSell">—</div></div>
@@ -634,14 +636,76 @@ function renderDataCoverage(d){
     `<tr><td>${r.category}</td><td>${r.use}</td><td>${r.latency}</td><td>${r.available ? "yes" : "no (no endpoint)"}</td></tr>`).join("");
 }
 
+const whaleFlowHistory = [];
+function pushWhaleFlowPoint(w){
+  if(!w || w.n == null) return;
+  const p = {
+    t: Date.now(),
+    buyPct: Number(w.buy_pct || 50),
+    net: Number(w.net_usd || 0),
+    buyUsd: Number(w.buy_usd || 0),
+    sellUsd: Number(w.sell_usd || 0),
+  };
+  const last = whaleFlowHistory[whaleFlowHistory.length-1];
+  if(last && Math.abs(last.t - p.t) < 2000 && last.buyPct===p.buyPct && last.net===p.net) return;
+  whaleFlowHistory.push(p);
+  if(whaleFlowHistory.length > 180) whaleFlowHistory.splice(0, whaleFlowHistory.length-180);
+}
+function drawWhaleFlowChart(){
+  const c = $("whaleFlowChart"); if(!c) return;
+  const ctx = c.getContext("2d");
+  const dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth || 300;
+  const H = c.clientHeight || 140;
+  c.width = Math.floor(W*dpr); c.height = Math.floor(H*dpr);
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,W,H);
+  // bg grid
+  ctx.strokeStyle = "#1a2233"; ctx.lineWidth = 1;
+  for(let i=1;i<4;i++){ const y = (H*i/4); ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+  ctx.fillStyle = "#8b96ab"; ctx.font = "10px ui-sans-serif,system-ui";
+  ctx.fillText("100%", 4, 10); ctx.fillText("50%", 4, H/2+3); ctx.fillText("0%", 4, H-4);
+  const pts = whaleFlowHistory.slice(-120);
+  if(pts.length < 2){
+    ctx.fillStyle = "#8b96ab"; ctx.fillText("Collecting live whale flow…", 40, H/2);
+    return;
+  }
+  const minT = pts[0].t, maxT = pts[pts.length-1].t || (minT+1);
+  const xFor = (t)=> 28 + (W-34) * ((t-minT)/Math.max(1,(maxT-minT)));
+  const yForPct = (p)=> H-10 - (H-20) * (p/100);
+  // 50% line
+  ctx.strokeStyle = "#2f3b55"; ctx.setLineDash([4,4]);
+  ctx.beginPath(); ctx.moveTo(28, yForPct(50)); ctx.lineTo(W-6, yForPct(50)); ctx.stroke(); ctx.setLineDash([]);
+  // buy% area/line
+  ctx.beginPath();
+  pts.forEach((p,i)=>{ const x=xFor(p.t), y=yForPct(p.buyPct); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.strokeStyle = "#2ee59d"; ctx.lineWidth = 2; ctx.stroke();
+  // sell% line
+  ctx.beginPath();
+  pts.forEach((p,i)=>{ const sell=100-p.buyPct; const x=xFor(p.t), y=yForPct(sell); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.strokeStyle = "#ff6b6b"; ctx.lineWidth = 1.5; ctx.stroke();
+  // net flow scaled line
+  const maxNet = Math.max(1000, ...pts.map(p=>Math.abs(p.net)));
+  ctx.beginPath();
+  pts.forEach((p,i)=>{ const x=xFor(p.t), y=yForPct(50 + (p.net/maxNet)*40); if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.strokeStyle = "#dce3f2"; ctx.lineWidth = 1; ctx.stroke();
+  // last labels
+  const last = pts[pts.length-1];
+  ctx.fillStyle = "#2ee59d"; ctx.fillText("buy "+last.buyPct.toFixed(0)+"%", W-78, 12);
+  ctx.fillStyle = "#ff6b6b"; ctx.fillText("sell "+(100-last.buyPct).toFixed(0)+"%", W-78, 24);
+  ctx.fillStyle = "#dce3f2"; ctx.fillText("net "+(last.net>=0?"+":"") + fmt$(Math.abs(last.net)).replace("$","$"), W-120, H-6);
+}
 function renderWhaleWatch(d){
   const el = $("whaleList"); if (!el) return;
   const w = (d && d.whales) || {};
   const set = (id, txt, cls) => { const e=$(id); if(!e) return; e.textContent = txt; if(cls) e.className = "v " + cls; };
   if (!w || w.n == null){
     el.innerHTML = `<p class="note">Whale watch unavailable right now (data source unreachable).</p>`;
+    drawWhaleFlowChart();
     return;
   }
+  pushWhaleFlowPoint(w);
+  drawWhaleFlowChart();
   const buyPct = Number(w.buy_pct || 50);
   const net = Number(w.net_usd || 0);
   set("whaleBuy", fmt$(w.buy_usd||0) + ` (${buyPct.toFixed(0)}%)`, "up");
