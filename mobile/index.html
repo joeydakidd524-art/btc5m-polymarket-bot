@@ -739,7 +739,7 @@ function renderLearning(d){
       `×${Number(st.sigma_multiplier||1).toFixed(2)} from ${st.sigma_samples||0} lock samples (activates at 30; raw ratio EMA ${st.sigma_ratio_ema!=null?Number(st.sigma_ratio_ema).toFixed(2):"—"})`,
       st.sigma_samples >= 30 ? "ACTIVE" : "learning…");
   if (cal.windows)
-    row("Exact-chart calibration", `reconstructed ticks vs published stamps, ${cal.windows} windows`, fmt$(cal.mae_diff_usd), "avg settlement-diff error");
+    row("Chart calibration (info)", `reconstructed ticks vs published stamps, ${cal.windows} windows`, fmt$(cal.mae_diff_usd), "avg settlement diff");
 
   const regimes = pr.regimes || {};
   for (const reg of ["low (<5bps)","mid (5-15bps)","high (>15bps)"]){
