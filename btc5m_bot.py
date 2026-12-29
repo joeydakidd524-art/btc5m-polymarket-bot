@@ -1020,6 +1020,8 @@ def send_order(order, client=None, log_path=None):
         record["exec_buffer"] = round(buf, 4)
     except Exception as e:
         record["bbo_lookup_error"] = type(e).__name__
+        # If BBO fails, still cross aggressively using max slippage cap.
+        limit_paid = min(0.99, max(0.01, paid + max_slip))
     # Final safety: keep limit sane and on 0.01 tick (Polymarket US).
     limit_paid = math.ceil(min(0.99, max(0.01, limit_paid)) * 100) / 100.0
     limit_paid = round(min(0.99, max(0.01, limit_paid)), 2)
@@ -1103,18 +1105,23 @@ def send_order(order, client=None, log_path=None):
     # One retry if IOC expired unfilled: refetch BBO and cross harder (within cap).
     if record.get("fill_note") == "expired_unfilled_ioc":
         try:
-            bid2, ask2 = fetch_bbo(order["marketSlug"])
+            bid2 = ask2 = None
+            try:
+                bid2, ask2 = fetch_bbo(order["marketSlug"])
+            except Exception as e:
+                record["retry_bbo_error"] = type(e).__name__
             spread2 = (ask2 - bid2) if (bid2 is not None and ask2 is not None) else None
             retry_buf = 0.06 + ((spread2 or 0.0) * 0.8)
             retry_buf = min(0.15, max(0.06, retry_buf))
             if order["side"] == "YES" and ask2 is not None:
-                retry_limit = min(0.99, max(ask2 + retry_buf, limit_paid + 0.02), paid + max_slip)
+                retry_limit = min(0.99, max(ask2 + retry_buf, limit_paid + 0.03), paid + max_slip)
             elif order["side"] == "NO" and bid2 is not None:
                 side_ask2 = 1.0 - bid2
-                retry_limit = min(0.99, max(side_ask2 + retry_buf, limit_paid + 0.02), paid + max_slip)
+                retry_limit = min(0.99, max(side_ask2 + retry_buf, limit_paid + 0.03), paid + max_slip)
             else:
-                retry_limit = min(0.99, limit_paid + 0.02, paid + max_slip)
-            retry_limit = round(retry_limit, 4)
+                # No BBO available: push harder toward max slippage cap.
+                retry_limit = min(0.99, max(limit_paid + 0.05, paid + max_slip))
+            retry_limit = round(math.ceil(retry_limit * 100) / 100.0, 2)
             if retry_limit > limit_paid:
                 resp2, out2 = _place_once(retry_limit, (client_order_id + "-r2")[:120])
                 out2["retry_of"] = record.get("order_id")
