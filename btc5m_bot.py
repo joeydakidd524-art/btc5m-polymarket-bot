@@ -1526,7 +1526,8 @@ def learning_probe_signal(debug, market):
 
     # Decision window: no fixed entry time. Wait for peak confidence seen in-window,
     # then enter once confidence dips from peak (or very late safety).
-    if rem > 55:
+    # Safer active mode: allow one small probe per 5-min window (earlier window).
+    if rem > 180:
         return None
     if rem < 8:
         return None
