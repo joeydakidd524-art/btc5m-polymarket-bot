@@ -811,9 +811,34 @@ def send_order(order, client=None, log_path=None):
         _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
         return {"id": "BLOCKED-<micro-live-guard>", "dry": True, "blocked": reason}
 
-    # Small execution slippage to improve IOC fills (live only).
-    slip = float(os.environ.get("POLYMARKET_LIVE_SLIPPAGE", "0.01"))
-    limit_paid = min(0.99, max(0.01, float(order["paid_price"]) + slip))
+    # Best-line execution: fetch fresh BBO, cross the ask for IOC fill,
+    # but cap overpayment. Sweep gets slightly more room (high certainty).
+    is_sweep = (order.get("strategy") == "A_sweep_high_certainty") or bool(order.get("sweep"))
+    base_slip = float(os.environ.get("POLYMARKET_LIVE_SLIPPAGE", "0.02"))
+    max_slip = float(os.environ.get("POLYMARKET_LIVE_MAX_SLIPPAGE", "0.08" if is_sweep else "0.05"))
+    paid = float(order["paid_price"])
+    limit_paid = min(0.99, max(0.01, paid + base_slip))
+    bbo_source = None
+    try:
+        bid, ask = fetch_bbo(order["marketSlug"])  # YES bid/ask
+        bbo_source = "bbo"
+        if (bid is None and ask is None):
+            bid, ask = get_bid_ask({"slug": order["marketSlug"], "bestBidQuote": None, "bestAskQuote": None})
+            bbo_source = "fallback"
+        if order["side"] == "YES" and ask is not None:
+            side_ask = ask
+            # Cross ask for IOC fill at best available line; never exceed cap.
+            limit_paid = min(0.99, max(side_ask, paid), paid + max_slip)
+            record["side_ask"] = side_ask
+        elif order["side"] == "NO" and bid is not None:
+            side_ask = 1.0 - bid  # cost to buy NO
+            limit_paid = min(0.99, max(side_ask, paid), paid + max_slip)
+            record["side_ask"] = side_ask
+        record["fresh_bbo"] = {"bid_yes": bid, "ask_yes": ask, "source": bbo_source}
+    except Exception as e:
+        record["bbo_lookup_error"] = type(e).__name__
+    # Final safety: keep limit sane
+    limit_paid = round(min(0.99, max(0.01, limit_paid)), 4)
     sdk_order = {
         "marketSlug": order["marketSlug"],
         "intent": ("ORDER_INTENT_BUY_LONG" if order["side"] == "YES"
@@ -827,6 +852,7 @@ def send_order(order, client=None, log_path=None):
         "clientOrderId": client_order_id,
     }
     record["limit_paid_with_slippage"] = limit_paid
+    record["max_slippage"] = max_slip
     t0 = time.time()
     client.orders.preview({"request": sdk_order})  # preview before create
     resp = client.orders.create(sdk_order)
