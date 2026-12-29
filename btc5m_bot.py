@@ -2111,8 +2111,8 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                     candidates.append(("YES", float(fair_up), float(ask_yes)))
                 if bid_yes is not None:
                     candidates.append(("NO", 1.0 - float(fair_up), 1.0 - float(bid_yes)))
-                # pick best edge, but require minimum sanity
-                candidates = [c for c in candidates if c[1] >= 0.55 and (c[1] - c[2]) >= 0.0 and c[2] <= 0.95]
+                # pick best edge, but require minimum sanity (avoid coin-flip/negative-edge entries)
+                candidates = [c for c in candidates if c[1] >= 0.62 and (c[1] - c[2]) >= 0.02 and c[2] <= 0.92]
                 if candidates:
                     side, true_prob, paid = max(candidates, key=lambda x: (x[1] - x[2], x[1]))
                     theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
