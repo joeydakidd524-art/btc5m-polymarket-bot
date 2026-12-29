@@ -811,18 +811,22 @@ def send_order(order, client=None, log_path=None):
         _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
         return {"id": "BLOCKED-<micro-live-guard>", "dry": True, "blocked": reason}
 
+    # Small execution slippage to improve IOC fills (live only).
+    slip = float(os.environ.get("POLYMARKET_LIVE_SLIPPAGE", "0.01"))
+    limit_paid = min(0.99, max(0.01, float(order["paid_price"]) + slip))
     sdk_order = {
         "marketSlug": order["marketSlug"],
         "intent": ("ORDER_INTENT_BUY_LONG" if order["side"] == "YES"
                    else "ORDER_INTENT_BUY_SHORT"),
         "type": "ORDER_TYPE_LIMIT",
-        "price": {"value": f"{yes_price_for(order['side'], order['paid_price']):.4f}",
+        "price": {"value": f"{yes_price_for(order['side'], limit_paid):.4f}",
                   "currency": "USD"},
         "quantity": order["contracts"],
         "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
         "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
         "clientOrderId": client_order_id,
     }
+    record["limit_paid_with_slippage"] = limit_paid
     t0 = time.time()
     client.orders.preview({"request": sdk_order})  # preview before create
     resp = client.orders.create(sdk_order)
@@ -830,6 +834,19 @@ def send_order(order, client=None, log_path=None):
     record["order_id"] = resp.get("id")
     record["latency_ms"] = int((time.time() - t0) * 1000)
     record["quantity_sent"] = order["contracts"]
+    # Check actual fill status (IOC orders may expire unfilled).
+    try:
+        oid = resp.get("id")
+        if oid:
+            status = client.get(f"/v1/order/{oid}", authenticated=True)
+            o = (status or {}).get("order") or {}
+            record["order_state"] = o.get("state")
+            record["cum_quantity"] = o.get("cumQuantity")
+            record["avg_px"] = ((o.get("avgPx") or {}).get("value"))
+            if o.get("state") == "ORDER_STATE_EXPIRED" and not float(o.get("cumQuantity") or 0):
+                record["fill_note"] = "expired_unfilled_ioc"
+    except Exception:
+        pass
     _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
     return resp
 
