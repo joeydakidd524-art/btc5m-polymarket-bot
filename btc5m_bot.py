@@ -717,6 +717,7 @@ def cashout_live_positions(client=None):
             return {"checked": 0, "cashed_out": 0}
     take_profit_pct = float(os.environ.get("LIVE_CASHOUT_PROFIT_PCT", "0.25"))  # +25%
     take_profit_min = float(os.environ.get("LIVE_CASHOUT_MIN_PROFIT_USD", "0.20"))
+    sweep_take_profit_pct = float(os.environ.get("SWEEP_CASHOUT_PROFIT_PCT", "0.10"))  # +10% for sweep
     checked = cashed = 0
     changed = False
     for p in positions:
@@ -727,6 +728,7 @@ def cashout_live_positions(client=None):
         slug = p.get("marketSlug")
         qty = float(p.get("quantity") or 0)
         entry = float(p.get("entry_price") or 0)
+        pos_take_profit_pct = sweep_take_profit_pct if p.get("strategy") == "A_sweep_high_certainty" else take_profit_pct
         if not slug or qty <= 0 or entry <= 0:
             continue
         try:
@@ -752,7 +754,7 @@ def cashout_live_positions(client=None):
         profit_usd = profit_per * qty
         if profit_per <= 0:
             continue
-        if profit_pct < take_profit_pct and profit_usd < take_profit_min:
+        if profit_pct < pos_take_profit_pct and profit_usd < take_profit_min:
             continue
         # place sell IOC
         try:
@@ -1083,6 +1085,7 @@ def send_order(order, client=None, log_path=None):
                                 "entry_price": entry,
                                 "quantity": qty,
                                 "status": "open",
+                                "strategy": order.get("strategy"),
                             }
                             existing = load_live_positions()
                             if not any(x.get("order_id") == oid for x in existing):
