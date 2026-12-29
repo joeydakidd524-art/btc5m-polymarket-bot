@@ -1956,9 +1956,12 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             if not (edge >= local_edge_floor and abs(diff) >= min_abs_diff
                     and agree and paid <= 0.99):
                 continue
-            # User preference: only high-probability trades (>=93%).
+            # User preference: only high-probability trades (>=93%) and not cheap <25c.
             if fair < 0.93:
                 debug[f"skip_{side}"] = f"fair prob {fair:.2f} below 93% minimum"
+                continue
+            if paid < 0.25:
+                debug[f"skip_{side}"] = f"paid {paid:.2f} below 25c minimum"
                 continue
             local_req = req
             # Self-correct from actual losses: tighten when this bucket has repeated losses.
