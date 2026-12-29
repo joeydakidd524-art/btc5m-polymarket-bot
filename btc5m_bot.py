@@ -617,6 +617,130 @@ def _micro_live_guard(order):
     return True, "ok"
 
 
+def get_available_balance_usd(client):
+    """Best-effort available USD balance from Polymarket US client.
+    Returns float USD or None if unavailable. Never raises."""
+    if client is None:
+        return None
+    # Try common SDK shapes defensively (SDK versions differ).
+    try_methods = [
+        ("account", "balance"),
+        ("account", "balances"),
+        ("accounts", "balance"),
+        ("balances", "get"),
+        ("balance", "get"),
+    ]
+    # Direct method attempts
+    for name in ("get_balance", "balance", "balances", "get_balances", "get_account_balance"):
+        fn = getattr(client, name, None)
+        if callable(fn):
+            try:
+                v = fn()
+                bal = _extract_usd_balance(v)
+                if bal is not None:
+                    return bal
+            except Exception:
+                pass
+    # Nested attribute attempts
+    for attr, method in try_methods:
+        obj = getattr(client, attr, None)
+        if obj is None:
+            continue
+        fn = getattr(obj, method, None) if not callable(obj) else obj
+        if callable(fn):
+            try:
+                v = fn()
+                bal = _extract_usd_balance(v)
+                if bal is not None:
+                    return bal
+            except Exception:
+                pass
+        # maybe dict-like attribute
+        bal = _extract_usd_balance(obj)
+        if bal is not None:
+            return bal
+    return None
+
+
+def _extract_usd_balance(v):
+    """Extract a USD balance number from common API/SDK response shapes."""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return float(v)
+        except Exception:
+            return None
+    if isinstance(v, dict):
+        # common shapes
+        for key in ("available", "available_balance", "cash", "buying_power",
+                    "balance", "usd", "USD", "availableBalance", "buyingPower"):
+            if key in v:
+                inner = v[key]
+                if isinstance(inner, dict):
+                    for k2 in ("value", "amount", "usd", "USD"):
+                        if k2 in inner:
+                            try:
+                                return float(inner[k2])
+                            except Exception:
+                                pass
+                try:
+                    return float(inner)
+                except Exception:
+                    pass
+        # maybe list of balances
+        for key in ("balances", "data", "items"):
+            if key in v and isinstance(v[key], list):
+                for item in v[key]:
+                    if isinstance(item, dict):
+                        cur = str(item.get("currency") or item.get("asset") or item.get("symbol") or "").upper()
+                        if cur in ("USD", "USDC", ""):
+                            bal = _extract_usd_balance(item)
+                            if bal is not None:
+                                return bal
+    if isinstance(v, list):
+        for item in v:
+            if isinstance(item, dict):
+                cur = str(item.get("currency") or item.get("asset") or item.get("symbol") or "").upper()
+                if cur in ("USD", "USDC", ""):
+                    for key in ("available", "available_balance", "cash", "balance", "value", "amount"):
+                        if key in item:
+                            try:
+                                return float(item[key])
+                            except Exception:
+                                pass
+    return None
+
+
+def cap_order_to_balance(order, available_usd, min_stake_usd=0.50):
+    """Cap order size to available balance. Returns (order, capped, reason)."""
+    if available_usd is None:
+        return order, False, None
+    paid = float(order.get("paid_price") or 0)
+    contracts = float(order.get("contracts") or 0)
+    if paid <= 0 or contracts <= 0:
+        return order, False, None
+    available = max(0.0, float(available_usd) - 0.05)  # small buffer
+    max_contracts = available / paid
+    stake = contracts * paid
+    if stake <= available:
+        return order, False, None
+    if max_contracts * paid < min_stake_usd:
+        return order, True, f"insufficient balance ${available_usd:.2f} for min stake ${min_stake_usd:.2f}"
+    new_contracts = math.floor(max_contracts * 100) / 100.0  # round down
+    if new_contracts <= 0:
+        return order, True, f"insufficient balance ${available_usd:.2f}"
+    new_order = {**order, "contracts": new_contracts,
+                 "gross_stake": round(new_contracts * paid, 4),
+                 "capped_to_balance": True,
+                 "available_balance_usd": round(float(available_usd), 4),
+                 "original_contracts": contracts,
+                 "original_gross_stake": round(stake, 4)}
+    return new_order, False, f"capped to balance ${available_usd:.2f}"
+
+
 def send_order(order, client=None, log_path=None):
     """order: dict with marketSlug, side ('YES'/'NO'), paid_price, contracts.
 
@@ -648,15 +772,42 @@ def send_order(order, client=None, log_path=None):
         _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
         return {"id": "DRY-<not-sent>", "dry": True, "client_order_id": client_order_id}
     # Live branch: operator-run only. Keys read from env, never printed/logged.
+    if client is None:
+        try:
+            from polymarket_us import PolymarketUS  # lazy: dry/paper needs no SDK
+        except Exception as e:
+            record["blocked"] = f"polymarket-us SDK not installed: {e}"
+            record["dry"] = True
+            _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
+            return {"id": "BLOCKED-<missing-sdk>", "dry": True, "blocked": record["blocked"]}
+        try:
+            client = PolymarketUS(key_id=os.environ["POLYMARKET_KEY_ID"],
+                                  secret_key=os.environ["POLYMARKET_SECRET_KEY"])
+        except Exception as e:
+            record["blocked"] = f"Polymarket client init failed: {type(e).__name__}"
+            record["dry"] = True
+            _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
+            return {"id": "BLOCKED-<client-init>", "dry": True, "blocked": record["blocked"]}
+
+    # Balance-aware sizing: use highest affordable amount (don't fail on fixed $10).
+    available_usd = get_available_balance_usd(client)
+    if available_usd is not None:
+        order, blocked_by_balance, bal_reason = cap_order_to_balance(order, available_usd)
+        record["available_balance_usd"] = round(float(available_usd), 4)
+        if bal_reason:
+            record["balance_note"] = bal_reason
+        if blocked_by_balance:
+            record["blocked"] = bal_reason
+            record["dry"] = True
+            _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
+            return {"id": "BLOCKED-<insufficient-balance>", "dry": True, "blocked": bal_reason}
+
     ok, reason = _micro_live_guard(order)
     if not ok:
         record["blocked"] = reason
         _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
         return {"id": "BLOCKED-<micro-live-guard>", "dry": True, "blocked": reason}
-    if client is None:
-        from polymarket_us import PolymarketUS  # lazy: dry/paper needs no SDK
-        client = PolymarketUS(key_id=os.environ["POLYMARKET_KEY_ID"],
-                              secret_key=os.environ["POLYMARKET_SECRET_KEY"])
+
     sdk_order = {
         "marketSlug": order["marketSlug"],
         "intent": ("ORDER_INTENT_BUY_LONG" if order["side"] == "YES"
@@ -675,6 +826,7 @@ def send_order(order, client=None, log_path=None):
     record["dry"] = False
     record["order_id"] = resp.get("id")
     record["latency_ms"] = int((time.time() - t0) * 1000)
+    record["quantity_sent"] = order["contracts"]
     _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
     return resp
 
