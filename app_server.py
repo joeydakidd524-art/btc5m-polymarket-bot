@@ -34,6 +34,19 @@ from env_file import load_env_file
 load_env_file(BASE / ".env")
 import btc5m_bot as bot  # noqa: E402
 
+# Seed committed research/log data into writable logs/ on fresh deploys (Render).
+SEED = BASE / "seed"
+try:
+    LOGS.mkdir(parents=True, exist_ok=True)
+    if SEED.exists():
+        for name in ("paper_trades.jsonl","verdicts.jsonl","window_profiles.jsonl","calibration.jsonl","resolutions.jsonl","learned.json"):
+            dst = LOGS / name
+            src = SEED / name
+            if src.exists() and (not dst.exists() or dst.stat().st_size == 0):
+                shutil.copy2(src, dst)
+except Exception:
+    pass
+
 PORT = int(os.environ.get("PORT", os.environ.get("BOT_APP_PORT", "8765")))
 HOST = os.environ.get("BOT_APP_HOST", "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
 CACHE_SECONDS = 2        # max staleness of a cached status snapshot

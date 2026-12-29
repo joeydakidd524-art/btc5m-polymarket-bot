@@ -1,0 +1,247 @@
+{
+ "profiles_windows": 207,
+ "sigma_samples": 194,
+ "sigma_ratio_ema": 0.434,
+ "sigma_multiplier": 0.7,
+ "fair_buckets": {
+  "8": {
+   "n": 18,
+   "avg_fair": 0.8541,
+   "empirical_up_raw": 0.8889,
+   "empirical_up": 0.8826
+  },
+  "0": {
+   "n": 67,
+   "avg_fair": 0.0157,
+   "empirical_up_raw": 0.0448,
+   "empirical_up": 0.0431
+  },
+  "9": {
+   "n": 61,
+   "avg_fair": 0.9761,
+   "empirical_up_raw": 0.9508,
+   "empirical_up": 0.9524
+  },
+  "5": {
+   "n": 5,
+   "avg_fair": 0.5543,
+   "empirical_up_raw": 0.8,
+   "empirical_up": 0.6908
+  },
+  "7": {
+   "n": 5,
+   "avg_fair": 0.7432,
+   "empirical_up_raw": 0.6,
+   "empirical_up": 0.6636
+  },
+  "2": {
+   "n": 5,
+   "avg_fair": 0.2239,
+   "empirical_up_raw": 0.2,
+   "empirical_up": 0.2106
+  },
+  "4": {
+   "n": 11,
+   "avg_fair": 0.4571,
+   "empirical_up_raw": 0.4545,
+   "empirical_up": 0.4552
+  },
+  "6": {
+   "n": 5,
+   "avg_fair": 0.6633,
+   "empirical_up_raw": 0.6,
+   "empirical_up": 0.6282
+  },
+  "1": {
+   "n": 15,
+   "avg_fair": 0.14,
+   "empirical_up_raw": 0.1333,
+   "empirical_up": 0.1347
+  },
+  "3": {
+   "n": 2,
+   "avg_fair": 0.369,
+   "empirical_up_raw": 0.5,
+   "empirical_up": 0.4126
+  }
+ },
+ "horizons": {
+  "final_minute": {
+   "n": 129,
+   "accuracy": 0.969,
+   "avg_edge": 0.0306,
+   "brier": 0.0274,
+   "high_conf_n": 120,
+   "high_conf_accuracy": 0.9833
+  },
+  "late_mid": {
+   "n": 29,
+   "accuracy": 0.7586,
+   "avg_edge": 0.2768,
+   "brier": 0.204,
+   "high_conf_n": 29,
+   "high_conf_accuracy": 0.7586
+  },
+  "mid_window": {
+   "n": 15,
+   "accuracy": 0.8,
+   "avg_edge": 0.2778,
+   "brier": 0.1718,
+   "high_conf_n": 15,
+   "high_conf_accuracy": 0.8
+  },
+  "early_mid": {
+   "n": 12,
+   "accuracy": 0.5833,
+   "avg_edge": 0.1791,
+   "brier": 0.2321,
+   "high_conf_n": 10,
+   "high_conf_accuracy": 0.7
+  },
+  "first_minute": {
+   "n": 13,
+   "accuracy": 0.6923,
+   "avg_edge": 0.0575,
+   "brier": 0.2028,
+   "high_conf_n": 2,
+   "high_conf_accuracy": 1.0
+  },
+  "trade_unknown": {
+   "n": 58,
+   "accuracy": 0.7759,
+   "avg_edge": 0.2142,
+   "brier": 0.1671,
+   "high_conf_n": 43,
+   "high_conf_accuracy": 0.8372
+  },
+  "trade_early_mid": {
+   "n": 3,
+   "accuracy": 0.0,
+   "avg_edge": 0.1696,
+   "brier": 0.4652,
+   "high_conf_n": 1,
+   "high_conf_accuracy": 0.0
+  },
+  "trade_late_mid": {
+   "n": 19,
+   "accuracy": 0.7895,
+   "avg_edge": 0.3152,
+   "brier": 0.1802,
+   "high_conf_n": 19,
+   "high_conf_accuracy": 0.7895
+  },
+  "trade_mid_window": {
+   "n": 8,
+   "accuracy": 0.75,
+   "avg_edge": 0.2769,
+   "brier": 0.2346,
+   "high_conf_n": 8,
+   "high_conf_accuracy": 0.75
+  },
+  "trade_final_minute": {
+   "n": 3,
+   "accuracy": 1.0,
+   "avg_edge": 0.139,
+   "brier": 0.0191,
+   "high_conf_n": 3,
+   "high_conf_accuracy": 1.0
+  },
+  "profile_final_minute": {
+   "n": 194,
+   "accuracy": 0.8866,
+   "avg_edge": 0.0,
+   "brier": 0.0861,
+   "high_conf_n": 173,
+   "high_conf_accuracy": 0.9191
+  }
+ },
+ "regime_stats": {
+  "mid_vol": {
+   "n": 156,
+   "accuracy": 0.8205
+  },
+  "low_vol": {
+   "n": 9,
+   "accuracy": 0.6667
+  },
+  "high_vol": {
+   "n": 42,
+   "accuracy": 0.9048
+  }
+ },
+ "trade_stats": {
+  "n": 91,
+  "wins": 52,
+  "losses": 39,
+  "pnl_net": 19.9796,
+  "forced_n": 16,
+  "forced_losses": 7
+ },
+ "loss_patterns": {
+  "confident:unknown:NO": {
+   "n": 14,
+   "pnl": -7.4846,
+   "avg_paid": 0.2086,
+   "avg_fair": 0.4313
+  },
+  "confident:unknown:YES": {
+   "n": 8,
+   "pnl": -5.6715,
+   "avg_paid": 0.205,
+   "avg_fair": 0.4182
+  },
+  "forced:unknown:YES": {
+   "n": 2,
+   "pnl": -1.3183,
+   "avg_paid": 0.39,
+   "avg_fair": 0.4038
+  },
+  "forced:unknown:NO": {
+   "n": 2,
+   "pnl": -1.8655,
+   "avg_paid": 0.465,
+   "avg_fair": 0.5491
+  },
+  "forced:early_mid:YES": {
+   "n": 2,
+   "pnl": -1.16,
+   "avg_paid": 0.58,
+   "avg_fair": 0.7066
+  },
+  "forced:early_mid:NO": {
+   "n": 1,
+   "pnl": -0.47,
+   "avg_paid": 0.47,
+   "avg_fair": 0.6282
+  },
+  "confident:late_mid:NO": {
+   "n": 3,
+   "pnl": -2.419,
+   "avg_paid": 0.2433,
+   "avg_fair": 0.3699
+  },
+  "confident:late_mid:YES": {
+   "n": 3,
+   "pnl": -5.3066,
+   "avg_paid": 0.6,
+   "avg_fair": 0.8957
+  },
+  "confident:final_minute:NO": {
+   "n": 2,
+   "pnl": -0.0305,
+   "avg_paid": 0.015,
+   "avg_fair": 0.1202
+  },
+  "confident:mid_window:NO": {
+   "n": 2,
+   "pnl": -7.2783,
+   "avg_paid": 0.78,
+   "avg_fair": 0.9618
+  }
+ },
+ "min_samples": {
+  "sigma": 30,
+  "fair_bucket": 50,
+  "confidence": 30
+ }
+}

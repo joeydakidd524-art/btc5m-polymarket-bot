@@ -672,7 +672,11 @@ def _append_jsonl(path, row):
 def _load_jsonl(path):
     path = Path(path)
     if not path.exists():
-        return []
+        seed = BASE / "seed" / path.name
+        if seed.exists():
+            path = seed
+        else:
+            return []
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
 
 
@@ -1805,12 +1809,14 @@ def required_confidence(remaining_s, learned, regime=None):
 
 def load_learned_state():
     """Persisted correction state (logs/learned.json); safe defaults."""
-    try:
-        d = json.loads((LOG_DIR / "learned.json").read_text())
-        if isinstance(d, dict):
-            return d
-    except Exception:
-        pass
+    for path in (LOG_DIR / "learned.json", BASE / "seed" / "learned.json"):
+        try:
+            if path.exists():
+                d = json.loads(path.read_text())
+                if isinstance(d, dict):
+                    return d
+        except Exception:
+            pass
     return {"sigma_multiplier": 1.0, "fair_buckets": {}}
 
 
