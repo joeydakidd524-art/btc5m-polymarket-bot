@@ -73,7 +73,7 @@ MIN_EDGE_HARD_FLOOR = 0.05      # learning can never go below 5c edge after fees
 MIN_EDGE_HARD_CEIL = 0.10       # ...or above 10c
 TARGET_PROFIT_MIN = 0.50        # legacy learned bounds (not used as hard target)
 TARGET_PROFIT_MAX = 2.00
-A_MIN_STAKE_USD = float(os.environ.get("A_MIN_STAKE_USD", "1.00"))
+A_MIN_STAKE_USD = float(os.environ.get("A_MIN_STAKE_USD", "0.50"))
 A_MAX_STAKE_USD = float(os.environ.get("A_MAX_STAKE_USD", str(MAX_STAKE_PER_WINDOW)))
 
 # High-certainty "sweep / loose change" lane (separate from Strategy A $1-target).
@@ -752,7 +752,7 @@ def _extract_usd_balance(v):
     return None
 
 
-def cap_order_to_balance(order, available_usd, min_stake_usd=0.50):
+def cap_order_to_balance(order, available_usd, min_stake_usd=0.25):
     """Cap order size to available balance. Returns (order, capped, reason)."""
     if available_usd is None:
         return order, False, None
@@ -1737,8 +1737,11 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 strength = min(1.0, (conf_surplus / 0.20) * 0.6 + min(1.0, edge_surplus / 0.10) * 0.4)
                 planned_stake = A_MIN_STAKE_USD + (A_MAX_STAKE_USD - A_MIN_STAKE_USD) * strength
                 planned_stake = min(spend_cap, max(A_MIN_STAKE_USD, planned_stake))
-                if planned_stake < A_MIN_STAKE_USD and available_usd is not None:
-                    debug["skip_balance"] = f"available ${available_usd:.2f} below min stake"
+                # If balance is tight, allow smaller stake down to $0.25.
+                if available_usd is not None and spend_cap < A_MIN_STAKE_USD:
+                    planned_stake = spend_cap
+                if planned_stake < 0.25:
+                    debug["skip_balance"] = f"available balance too low (${available_usd:.2f})" if available_usd is not None else "stake below minimum"
                     return False
                 sized = size_for_fixed_stake(paid, theta, planned_stake)
                 if not sized:
