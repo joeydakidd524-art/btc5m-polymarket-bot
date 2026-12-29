@@ -2112,7 +2112,7 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                     spend_cap = MAX_STAKE_PER_WINDOW
                     if available_usd is not None:
                         spend_cap = min(spend_cap, max(0.0, float(available_usd) - 0.05))
-                    planned_stake = max(A_MIN_STAKE_USD, min(spend_cap, 1.00))
+                    planned_stake = max(A_MIN_STAKE_USD, min(spend_cap, 3.00))
                     if planned_stake >= 0.25:
                         sized = size_for_fixed_stake(float(paid), theta, planned_stake)
                         if sized:
