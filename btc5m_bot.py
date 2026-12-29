@@ -75,18 +75,19 @@ TARGET_PROFIT_MIN = 0.50        # learned sizing bounds; $5 / 100-contract caps 
 TARGET_PROFIT_MAX = 2.00
 
 # High-certainty "sweep / loose change" lane (separate from Strategy A $1-target).
-# Designed for near-locked outcomes only: tiny profit, very strict gates.
+# Targets 98-99% near-expiry positions; one trade per 5m window when possible.
 SWEEP_ENABLED = os.environ.get("SWEEP_ENABLED", "1") == "1"
 SWEEP_MAX_STAKE_USD = float(os.environ.get("SWEEP_MAX_STAKE_USD", "1.00"))
 SWEEP_MAX_PRICE = float(os.environ.get("SWEEP_MAX_PRICE", "0.995"))
-SWEEP_MIN_TRUE_PROB = float(os.environ.get("SWEEP_MIN_TRUE_PROB", "0.995"))
+SWEEP_MIN_TRUE_PROB = float(os.environ.get("SWEEP_MIN_TRUE_PROB", "0.98"))
 SWEEP_MIN_NET_PROFIT_PER_CONTRACT = float(os.environ.get("SWEEP_MIN_NET_PROFIT_PER_CONTRACT", "0.001"))
-SWEEP_MAX_SPREAD = float(os.environ.get("SWEEP_MAX_SPREAD", "0.02"))
+SWEEP_MAX_SPREAD = float(os.environ.get("SWEEP_MAX_SPREAD", "0.03"))
 SWEEP_MIN_REMAINING_S = int(os.environ.get("SWEEP_MIN_REMAINING_S", "8"))
-SWEEP_MAX_REMAINING_S = int(os.environ.get("SWEEP_MAX_REMAINING_S", "25"))
-SWEEP_BUFFER_SIGMA = float(os.environ.get("SWEEP_BUFFER_SIGMA", "4.0"))
-SWEEP_BUFFER_USD = float(os.environ.get("SWEEP_BUFFER_USD", "25.0"))
-SWEEP_MIN_BUFFER_BPS = float(os.environ.get("SWEEP_MIN_BUFFER_BPS", "8.0"))  # distance vs PTB in bps
+SWEEP_MAX_REMAINING_S = int(os.environ.get("SWEEP_MAX_REMAINING_S", "120"))
+SWEEP_BUFFER_SIGMA = float(os.environ.get("SWEEP_BUFFER_SIGMA", "2.5"))
+SWEEP_BUFFER_USD = float(os.environ.get("SWEEP_BUFFER_USD", "12.0"))
+SWEEP_MIN_BUFFER_BPS = float(os.environ.get("SWEEP_MIN_BUFFER_BPS", "5.0"))  # distance vs PTB in bps
+_SWEEP_PEAK = {}  # window_start -> best candidate
 
 # Learning probe: when A confidence gate blocks, take a tiny model-direction
 # trade so the bot keeps collecting outcome data. Paper-first by default.
@@ -1122,8 +1123,9 @@ def learning_probe_signal(debug, market):
 
 
 def sweep_signals(debug, market, learned=None):
-    """High-certainty 'loose change' sweep (separate from Strategy A $1-target).
-    Near-locked outcomes only: tiny profit, very strict gates. No loose trades."""
+    """High-value 98-99% sweep (separate from Strategy A).
+    One trade per 5m window: finds best near-expiry 98/99%+ side above/below PTB
+    with strict guards. No loose trades."""
     if not SWEEP_ENABLED:
         return []
     rem = debug.get("remaining_s")
@@ -1140,71 +1142,62 @@ def sweep_signals(debug, market, learned=None):
     conf = debug.get("confidence")
     cur = debug.get("current_brti")
     tap = debug.get("time_above_ptb_frac")
+    ws = debug.get("window_start")
     if ptb is None or fair_up is None or diff is None or cur is None:
         return []
-    # Must be highly confident and not in risky regime.
-    if conf is None or conf < max(0.95, SWEEP_MIN_TRUE_PROB - 0.01):
-        return []
-    if debug.get("market_risk") in ("high", "medium"):
-        return []
-    if debug.get("cascade_risk") == "high":
+    if debug.get("market_risk") == "high" or debug.get("cascade_risk") == "high":
         return []
     theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
     if ask_yes is not None and bid_yes is not None:
         spread = ask_yes - bid_yes
         if spread < 0 or spread > SWEEP_MAX_SPREAD:
             return []
-    else:
-        spread = None
 
     learned = learned or {}
     loss_patterns = learned.get("loss_patterns") or {}
-    # Self-learn: if sweep has lost in this horizon before, require stricter buffer/prob.
     extra_prob = 0.0
     extra_buf = 0.0
     for side_name in ("YES", "NO"):
         lp = loss_patterns.get(f"A_sweep_high_certainty:{horizon_bucket(rem)}:{side_name}") or {}
         if (lp.get("n") or 0) >= 1:
             extra_prob = max(extra_prob, 0.003)
-            extra_buf = max(extra_buf, 10.0)
+            extra_buf = max(extra_buf, 8.0)
         if (lp.get("n") or 0) >= 2:
             extra_prob = max(extra_prob, 0.01)
-            extra_buf = max(extra_buf, 25.0)
+            extra_buf = max(extra_buf, 20.0)
 
     sigma_v = max(float(sigma or 0.0), 1.0)
     buf = max(SWEEP_BUFFER_USD + extra_buf, (SWEEP_BUFFER_SIGMA * sigma_v) + extra_buf)
     bps = abs(float(diff)) / max(float(ptb), 1.0) * 10000.0
-    out = []
+
+    # Evaluate both sides and keep best qualifying 98/99% candidate.
+    candidates = []
     sides = []
     if ask_yes is not None:
         sides.append(("YES", fair_up, ask_yes))
     if bid_yes is not None:
         sides.append(("NO", 1.0 - fair_up, 1.0 - bid_yes))
     for side, true_prob, paid in sides:
-        if paid is None or paid > SWEEP_MAX_PRICE or paid <= 0:
+        if paid is None or paid <= 0 or paid > SWEEP_MAX_PRICE:
             continue
         min_prob = min(0.9995, SWEEP_MIN_TRUE_PROB + extra_prob)
+        # "98/99% positions": primary target. Allow 97%+ only very late if needed.
         if true_prob < min_prob:
-            continue
-        # Must be far from PTB (absolute + sigma + bps) and current price on correct side.
-        if bps < (SWEEP_MIN_BUFFER_BPS + (2.0 if extra_buf else 0.0)):
+            if not (rem <= 20 and true_prob >= max(0.97, min_prob - 0.01)):
+                continue
+        # Must be significantly on correct side of PTB and near expiry line.
+        if bps < (SWEEP_MIN_BUFFER_BPS + (1.0 if extra_buf else 0.0)):
             continue
         if side == "YES":
-            if diff < buf:
+            if diff < buf or cur < ptb + max(4.0, sigma_v * 0.35):
                 continue
-            if cur < ptb + max(5.0, sigma_v * 0.5):
-                continue
-            # Near-expiry lock evidence: almost all recent window time above PTB.
-            if tap is not None and tap < 0.90:
+            if tap is not None and tap < 0.80:
                 continue
         else:
-            if diff > -buf:
+            if diff > -buf or cur > ptb - max(4.0, sigma_v * 0.35):
                 continue
-            if cur > ptb - max(5.0, sigma_v * 0.5):
+            if tap is not None and tap > 0.20:
                 continue
-            if tap is not None and tap > 0.10:
-                continue
-        # Avoid expensive/illiquid "maybe" quotes; price itself must be near-certain.
         if paid < 0.90:
             continue
         sized = size_for_fixed_stake(paid, theta, SWEEP_MAX_STAKE_USD)
@@ -1213,37 +1206,58 @@ def sweep_signals(debug, market, learned=None):
         contracts, gross_stake, net_profit_pc = sized
         if net_profit_pc < SWEEP_MIN_NET_PROFIT_PER_CONTRACT:
             continue
-        # Conservative expected net uses a small probability haircut.
-        p_conservative = max(0.0, min(1.0, true_prob - 0.002))
+        p_conservative = max(0.0, min(1.0, true_prob - 0.003))
         expected_net = round(contracts * (p_conservative * net_profit_pc - (1.0 - p_conservative) * (paid + fee_per_contract(paid, theta, rebate=True))), 4)
         if expected_net <= 0:
             continue
-        # Never sweep when model is contradicting actual side.
-        if (side == "YES" and fair_up < min_prob) or (side == "NO" and (1.0 - fair_up) < min_prob):
-            continue
-        out.append({
+        score = (true_prob * 1000) + (bps * 0.1) + (net_profit_pc * 10) - (paid * 2)
+        candidates.append({
             "strategy": "A_sweep_high_certainty",
-            "side": side,
-            "paid_price": paid,
-            "fair_prob": true_prob,
-            "edge": round(true_prob - paid, 6),
-            "contracts": contracts,
-            "gross_stake": gross_stake,
-            "theta_gross": theta,
+            "side": side, "paid_price": paid, "fair_prob": true_prob,
+            "edge": round(true_prob - paid, 6), "contracts": contracts,
+            "gross_stake": gross_stake, "theta_gross": theta,
             "target_profit_usd": None,
             "net_profit_per_contract": round(net_profit_pc, 6),
-            "expected_net_usd": expected_net,
-            "confidence": conf,
-            "confidence_required": min_prob,
-            "horizon": horizon_bucket(rem),
-            "remaining_s": rem,
-            "market_risk": debug.get("market_risk"),
-            "forced_learning_trade": False,
-            "sweep": True,
-            "sweep_buffer_usd": round(buf, 3),
-            "sweep_bps": round(bps, 3),
+            "expected_net_usd": expected_net, "confidence": conf,
+            "confidence_required": min_prob, "horizon": horizon_bucket(rem),
+            "remaining_s": rem, "market_risk": debug.get("market_risk"),
+            "forced_learning_trade": False, "sweep": True,
+            "sweep_buffer_usd": round(buf, 3), "sweep_bps": round(bps, 3),
+            "_score": score,
         })
-    return out
+
+    if not candidates:
+        return []
+    best = max(candidates, key=lambda x: x["_score"])
+    # Track best candidate over the window; emit once in decision window (every 5m).
+    st = _SWEEP_PEAK.get(ws) or {}
+    if (not st.get("best")) or best["_score"] >= float(st.get("score", -1e9)):
+        st = {"best": best, "score": best["_score"], "best_rem": rem}
+    st["last_rem"] = rem
+    if ws is not None:
+        _SWEEP_PEAK[ws] = st
+        for k in [k for k in list(_SWEEP_PEAK.keys()) if isinstance(k, int) and k < ws - 900]:
+            _SWEEP_PEAK.pop(k, None)
+
+    # No fixed time: emit when we have a 98/99% candidate and we're in the decision
+    # zone, or at late safety point to ensure one trade per window.
+    chosen = st.get("best")
+    if not chosen:
+        return []
+    is_98_99 = float(chosen.get("fair_prob") or 0) >= 0.98
+    if rem > 35 and not (is_98_99 and rem <= 60):
+        # allow earlier only for true 98/99% lockups
+        return []
+    if rem > 20 and float(chosen.get("fair_prob") or 0) >= float(best.get("fair_prob") or 0) - 0.001 and is_98_99:
+        # if still at peak 98/99%, wait briefly unless late
+        pass
+    if rem > 20 and not is_98_99:
+        return []
+    chosen = dict(chosen)
+    chosen.pop("_score", None)
+    chosen["remaining_s"] = rem
+    chosen["horizon"] = horizon_bucket(rem)
+    return [chosen]
 
 
 def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_context=None):

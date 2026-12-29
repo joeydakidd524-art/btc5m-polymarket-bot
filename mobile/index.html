@@ -555,7 +555,7 @@ function render(d){
   const per = paper.per_strategy || {};
   const names = {
     A_projection:["A · Projection","full window, confidence-backed (only strategy)"],
-    A_sweep_high_certainty:["A · Sweep","late locked-only high-certainty lane (tiny stake, strict buffer)"]
+    A_sweep_high_certainty:["Sweep","late high-value 98-99% lane (every-window target, strict guards)"]
   };
   const keys = [...Object.keys(names), ...Object.keys(per).filter(k=>!names[k])];
   $("stratList").innerHTML = keys.map(k => {
@@ -604,7 +604,7 @@ function render(d){
     ["Learned sigma ×", s.sigma_multiplier ? "×" + Number(s.sigma_multiplier).toFixed(2) : "×1.00 (learning)"],
     ["Polymarket API key", s.api_key_configured ? "Configured (hidden)" : "Not configured (paper only)"],
     ["Live trading", s.live_trading_enabled ? (s.micro_live_confirmed ? "ENABLED (real orders)" : "Flag on but not confirmed") : "Off (paper only)"],
-    ["Loose-change sweep", s.sweep_enabled ? `ON (max $${Number(s.sweep_max_stake_usd||0).toFixed(2)}, p>=${((s.sweep_min_true_prob||0)*100).toFixed(1)}%, <=${s.sweep_max_price||"?"}¢, ${Array.isArray(s.sweep_remaining_s)?s.sweep_remaining_s[1]+"-"+s.sweep_remaining_s[0]+"s":""})` : "Off"],
+    ["Sweep (98-99%)", s.sweep_enabled ? `ON every window (max $${Number(s.sweep_max_stake_usd||0).toFixed(2)}, target p>=${((s.sweep_min_true_prob||0)*100).toFixed(1)}%, <=${s.sweep_max_price||"?"}¢)` : "Off"],
     ["Learning probe", s.learning_probe_enabled ? `ON (tiny stake $${Number(s.learning_probe_max_stake_usd||0).toFixed(2)} per window when A skips${s.learning_probe_live?" · live":" · paper-only"})` : "Off"],
   ];
   $("settingsTable").querySelector("tbody").innerHTML =
