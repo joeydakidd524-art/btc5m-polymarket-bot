@@ -789,18 +789,21 @@ def send_order(order, client=None, log_path=None):
             _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
             return {"id": "BLOCKED-<client-init>", "dry": True, "blocked": record["blocked"]}
 
-    # Balance-aware sizing: use highest affordable amount (don't fail on fixed $10).
-    available_usd = get_available_balance_usd(client)
-    if available_usd is not None:
-        order, blocked_by_balance, bal_reason = cap_order_to_balance(order, available_usd)
-        record["available_balance_usd"] = round(float(available_usd), 4)
-        if bal_reason:
-            record["balance_note"] = bal_reason
-        if blocked_by_balance:
-            record["blocked"] = bal_reason
-            record["dry"] = True
-            _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
-            return {"id": "BLOCKED-<insufficient-balance>", "dry": True, "blocked": bal_reason}
+    # Balance-aware sizing for Sweep only: use highest affordable amount.
+    # Keep Strategy A sizing unchanged.
+    is_sweep = (order.get("strategy") == "A_sweep_high_certainty") or bool(order.get("sweep"))
+    if is_sweep:
+        available_usd = get_available_balance_usd(client)
+        if available_usd is not None:
+            order, blocked_by_balance, bal_reason = cap_order_to_balance(order, available_usd)
+            record["available_balance_usd"] = round(float(available_usd), 4)
+            if bal_reason:
+                record["balance_note"] = bal_reason
+            if blocked_by_balance:
+                record["blocked"] = bal_reason
+                record["dry"] = True
+                _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
+                return {"id": "BLOCKED-<insufficient-balance>", "dry": True, "blocked": bal_reason}
 
     ok, reason = _micro_live_guard(order)
     if not ok:
