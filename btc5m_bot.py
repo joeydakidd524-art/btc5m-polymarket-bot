@@ -1766,7 +1766,15 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             edge = fair - paid
             agree = True if proj.get("recon_used") else \
                 (diff > 0) == (proj["projected_settlement"] - ptb > 0)
-            if not (edge >= edge_floor and abs(diff) >= min_abs_diff
+            # Small-gap allowance: mid-priced entries (40-70c) with solid confidence
+            # have been profitable; allow slightly smaller edge there.
+            local_edge_floor = edge_floor
+            if 0.40 <= paid <= 0.70 and conf >= (req + 0.03):
+                local_edge_floor = max(0.06, edge_floor - 0.02)
+            # Very expensive entries need full edge (bad R/R).
+            if paid >= 0.85:
+                local_edge_floor = max(local_edge_floor, edge_floor + 0.01)
+            if not (edge >= local_edge_floor and abs(diff) >= min_abs_diff
                     and agree and paid <= 0.85):
                 continue
             local_req = req
