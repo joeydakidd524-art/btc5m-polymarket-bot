@@ -16,6 +16,7 @@ sets POLYMARKET_LIVE_TRADING=1 themselves in a shell (see README).
 import json
 import os
 import signal
+import shutil
 import subprocess
 import sys
 import threading
@@ -34,6 +35,8 @@ from env_file import load_env_file
 load_env_file(BASE / ".env")
 import btc5m_bot as bot  # noqa: E402
 
+APP_CONTROL_TOKEN = os.environ.get("APP_CONTROL_TOKEN", "").strip()
+
 # Seed committed research/log data into writable logs/ on fresh deploys (Render).
 SEED = BASE / "seed"
 try:
@@ -48,7 +51,8 @@ except Exception:
     pass
 
 PORT = int(os.environ.get("PORT", os.environ.get("BOT_APP_PORT", "8765")))
-HOST = os.environ.get("BOT_APP_HOST", "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
+HOST = os.environ.get("BOT_APP_HOST", "127.0.0.1")  # localhost-only by default for personal use
+# Set BOT_APP_HOST=0.0.0.0 explicitly only if you intentionally need LAN/cloud access.
 CACHE_SECONDS = 2        # max staleness of a cached status snapshot
 BACKGROUND_REFRESH_SECONDS = 2
 STREAM_SECONDS = 2       # SSE push cadence (background loop refreshes at same rate)
@@ -256,10 +260,171 @@ def profile_summary():
             "avg_flips_5s": avg(rows, "flips_5s")}
 
 
+def _bucket_key(name, value):
+    return f"{name}={value}"
+
+
 def learning_summary():
+    trades = [t for t in bot._load_jsonl(LOGS / "paper_trades.jsonl")
+              if t.get("strategy") == "A_projection"]
+    res_rows = bot._load_jsonl(LOGS / "resolutions.jsonl")
+    res = {r["market_slug"]: (r["priceToBeat"], r["settlementPrice"]) for r in res_rows}
+    settled = [t for t in bot.settle_paper_trades(trades, res) if t.get("outcome") != "unresolved"]
+    settled = sorted(settled, key=lambda t: t.get("ts", ""))
+
+    def stats(items):
+        n = len(items)
+        wins = sum(1 for t in items if t.get("outcome") == "won")
+        pnl = sum(float(t.get("pnl_net_of_rebate") or 0.0) for t in items)
+        stake = sum(float(t.get("gross_stake") or 0.0) for t in items)
+        return {
+            "n": n,
+            "wins": wins,
+            "losses": n - wins,
+            "win_rate": round(wins / n, 4) if n else 0.0,
+            "pnl_net": round(pnl, 4),
+            "avg_pnl": round(pnl / n, 4) if n else 0.0,
+            "stake": round(stake, 4),
+        }
+
+    rolling = {"last_20": stats(settled[-20:]), "last_50": stats(settled[-50:]), "all": stats(settled)}
+
+    # Bucketed learning
+    buckets = {}
+    def add_bucket(bucket_name, bucket_value, t):
+        b = buckets.setdefault(bucket_name, {})
+        row = b.setdefault(str(bucket_value), [])
+        row.append(t)
+
+    for t in settled:
+        fair = float(t.get("fair_prob") or 0.0)
+        side = t.get("side")
+        fair_up = fair if side == "YES" else (1.0 - fair)
+        opposite = (side == "YES" and fair_up < 0.5) or (side == "NO" and fair_up > 0.5)
+        conf = t.get("confidence")
+        try: conf = float(conf)
+        except Exception: conf = None
+        conf_band = "unknown"
+        if conf is not None:
+            conf_band = "<0.50" if conf < 0.50 else "0.50-0.55" if conf < 0.55 else "0.55-0.60" if conf < 0.60 else ">=0.60"
+        paid = float(t.get("paid_price") or 0.0)
+        price_band = "<=0.20" if paid <= 0.20 else "0.21-0.40" if paid <= 0.40 else "0.41-0.60" if paid <= 0.60 else ">0.60"
+        rem = t.get("remaining_s")
+        try: rem = int(rem)
+        except Exception: rem = None
+        time_band = "unknown"
+        if rem is not None:
+            time_band = "<=90s" if rem <= 90 else "91-180s" if rem <= 180 else ">180s"
+        add_bucket("setup_type", t.get("setup_type") or "unknown", t)
+        add_bucket("horizon", t.get("horizon") or "unknown", t)
+        add_bucket("market_risk", t.get("market_risk") or "unknown", t)
+        add_bucket("direction_alignment", "opposite" if opposite else "model_aligned", t)
+        add_bucket("confidence_band", conf_band, t)
+        add_bucket("price_band", price_band, t)
+        add_bucket("time_left_band", time_band, t)
+
+    bucket_stats = {}
+    for name, groups in buckets.items():
+        rows = []
+        for value, items in groups.items():
+            row = {"value": value, **stats(items)}
+            rows.append(row)
+        rows.sort(key=lambda r: (-r["n"], r["pnl_net"]))
+        bucket_stats[name] = rows
+
+    # Simple calibration score (Brier score): lower is better. 0.25 = coin flip.
+    brier_n = 0
+    brier_sum = 0.0
+    calib_bins = {}
+    for t in settled:
+        p = t.get("fair_prob")
+        try:
+            p = float(p)
+        except Exception:
+            p = None
+        if p is None or p < 0 or p > 1:
+            continue
+        y = 1.0 if t.get("outcome") == "won" else 0.0
+        brier_sum += (p - y) ** 2
+        brier_n += 1
+        # 10% bins
+        lo = int(min(0.99, max(0.0, p)) * 10) * 10
+        hi = lo + 10
+        key = f"{lo}-{hi}%"
+        b = calib_bins.setdefault(key, {"bin": key, "lo": lo, "n": 0, "wins": 0, "p_sum": 0.0})
+        b["n"] += 1; b["wins"] += int(y); b["p_sum"] += p
+    calibration_score = {
+        "brier_score": round(brier_sum / brier_n, 6) if brier_n else None,
+        "brier_n": brier_n,
+        "brier_note": "Lower is better (0=perfect, 0.25=coin-flip baseline). Uses traded-side fair_prob vs outcome.",
+    }
+    prob_calibration = []
+    for b in sorted(calib_bins.values(), key=lambda x: x["lo"]):
+        n=b["n"]; prob_calibration.append({
+            "bin": b["bin"], "n": n,
+            "predicted_avg": round(b["p_sum"]/n, 4) if n else None,
+            "actual_win_rate": round(b["wins"]/n, 4) if n else None,
+            "gap": round((b["wins"]/n - b["p_sum"]/n), 4) if n else None,
+        })
+
+    # Loss-pattern detector (report-only, no auto rule changes)
+    recommendations = []
+    for row in bucket_stats.get("direction_alignment", []):
+        if row["value"] == "opposite" and row["n"] >= 3 and row["pnl_net"] < 0:
+            recommendations.append({
+                "level": "applied" if row["n"] >= 1 else "warn",
+                "pattern": "opposite-side entries",
+                "evidence": f"{row['n']} trades, win_rate {row['win_rate']*100:.1f}%, pnl ${row['pnl_net']:+.2f}",
+                "suggestion": "Keep blocked on clear model lean (<=45%/>=55%). [APPLIED]",
+                "auto_applied": False,
+            })
+    for row in bucket_stats.get("setup_type", []):
+        if row["value"] == "neutral" and row["n"] >= 5 and row["win_rate"] < 0.50:
+            recommendations.append({
+                "level": "warn",
+                "pattern": "neutral setup underperforming",
+                "evidence": f"{row['n']} trades, win_rate {row['win_rate']*100:.1f}%, pnl ${row['pnl_net']:+.2f}",
+                "suggestion": "Consider higher confidence requirement for neutral setups (NOT auto-applied).",
+                "auto_applied": False,
+            })
+    for row in bucket_stats.get("confidence_band", []):
+        if row["value"] == "<0.50" and row["n"] >= 5 and row["win_rate"] < 0.50:
+            recommendations.append({
+                "level": "warn",
+                "pattern": "low-confidence trades underperforming",
+                "evidence": f"{row['n']} trades, win_rate {row['win_rate']*100:.1f}%, pnl ${row['pnl_net']:+.2f}",
+                "suggestion": "Consider raising CONFIDENCE_REQ_OVERRIDE after sample review (NOT auto-applied).",
+                "auto_applied": False,
+            })
+    for row in bucket_stats.get("time_left_band", []):
+        if row["value"] == "<=90s" and row["n"] >= 5 and row["win_rate"] < 0.50:
+            recommendations.append({
+                "level": "warn",
+                "pattern": "late entries (<=90s) underperforming",
+                "evidence": f"{row['n']} trades, win_rate {row['win_rate']*100:.1f}%, pnl ${row['pnl_net']:+.2f}",
+                "suggestion": "Consider tightening late-entry quality gate (NOT auto-applied).",
+                "auto_applied": False,
+            })
+    if not recommendations:
+        recommendations.append({
+            "level": "ok",
+            "pattern": "no strong negative pattern detected",
+            "evidence": f"{len(settled)} resolved trades reviewed",
+            "suggestion": "Keep collecting data; review at 30/50 resolved trades.",
+            "auto_applied": False,
+        })
+
+    candidates = bot._load_jsonl(LOGS / "candidates.jsonl")
     return {"state": bot.load_learned_state(),
             "profiles": profile_summary(),
-            "calibration": calibration_summary()}
+            "calibration": calibration_summary(),
+            "rolling": rolling,
+            "buckets": bucket_stats,
+            "recommendations": recommendations,
+            "calibration_score": calibration_score,
+            "prob_calibration": prob_calibration,
+            "candidates_logged": len(candidates),
+            "candidates_recent": candidates[-10:]}
 
 
 DATA_COVERAGE = [
@@ -495,9 +660,15 @@ def _cache_get():
         return _cache["ts"], _cache["data"], _cache["window"]
 
 
-def _cache_put(data, window):
+def _cache_put(data, window=None):
+    # Trust the snapshot's own window when available to avoid rollover races.
+    snap_win = ((data or {}).get("live") or {}).get("window_start") or window
     with _lock:
-        _cache.update(ts=time.time(), data=data, window=window)
+        _cache.update(ts=time.time(), data=data, window=snap_win)
+
+
+def _snapshot_window(data):
+    return ((data or {}).get("live") or {}).get("window_start")
 
 
 def _compute_snapshot():
@@ -530,14 +701,6 @@ def _compute_snapshot():
                 "live_trading_enabled": os.environ.get("POLYMARKET_LIVE_TRADING") == "1",
                 "micro_live_confirmed": os.environ.get("POLYMARKET_MICRO_LIVE_CONFIRMED") == "1",
                 "api_key_configured": bool(os.environ.get("POLYMARKET_KEY_ID")) and bool(os.environ.get("POLYMARKET_SECRET_KEY")),
-                "sweep_enabled": bot.SWEEP_ENABLED,
-                "sweep_max_stake_usd": bot.SWEEP_MAX_STAKE_USD,
-                "sweep_min_true_prob": bot.SWEEP_MIN_TRUE_PROB,
-                "sweep_max_price": bot.SWEEP_MAX_PRICE,
-                "sweep_remaining_s": [bot.SWEEP_MIN_REMAINING_S, bot.SWEEP_MAX_REMAINING_S],
-                "learning_probe_enabled": bot.LEARNING_PROBE_ENABLED,
-                "learning_probe_live": bot.LEARNING_PROBE_LIVE,
-                "learning_probe_max_stake_usd": bot.LEARNING_PROBE_MAX_STAKE_USD,
             }}
     try:
         data["live"] = live_snapshot()
@@ -574,13 +737,20 @@ def _compute_snapshot():
     return data
 
 
+def _cache_matches_window(cached, cached_win, win):
+    if cached is None:
+        return False
+    snap_win = _snapshot_window(cached) or cached_win
+    return snap_win == win
+
+
 def status_snapshot(force=False):
     now = time.time()
     win = bot.window_start(now)
     ts, cached, cached_win = _cache_get()
     # Never serve a previous 5m window, and retry gateway errors quickly.
-    if not force and cached is not None and cached_win == win:
-        err = (cached.get("live") or {}).get("error")
+    if not force and _cache_matches_window(cached, cached_win, win):
+        err = ((cached.get("live") or {}).get("error"))
         ttl = 0.5 if err else CACHE_SECONDS
         if now - ts < ttl:
             return cached
@@ -589,18 +759,18 @@ def status_snapshot(force=False):
     got = _refreshing.acquire(blocking=False)
     if not got:
         # Another refresh is in flight; serve stale same-window cache if available.
-        if not force and cached is not None and cached_win == win:
+        if not force and _cache_matches_window(cached, cached_win, win):
             return cached
         # No usable cache for this window (or force requested): wait for in-flight refresh.
         if _refreshing.acquire(timeout=3):
             _refreshing.release()
         _, cached2, win2 = _cache_get()
         cur = bot.window_start()
-        if not force and cached2 is not None and win2 == cur:
+        if not force and _cache_matches_window(cached2, win2, cur):
             return cached2
         # Force requested or still wrong window (rollover race): compute fresh.
         data = _compute_snapshot()
-        _cache_put(data, bot.window_start())
+        _cache_put(data)
         return data
 
     try:
@@ -608,13 +778,13 @@ def status_snapshot(force=False):
         ts2, cached2, win2 = _cache_get()
         now2 = time.time()
         win_now = bot.window_start(now2)
-        if not force and cached2 is not None and win2 == win_now:
-            err = (cached2.get("live") or {}).get("error")
+        if not force and _cache_matches_window(cached2, win2, win_now):
+            err = ((cached2.get("live") or {}).get("error"))
             ttl = 0.5 if err else CACHE_SECONDS
             if now2 - ts2 < ttl:
                 return cached2
         data = _compute_snapshot()
-        _cache_put(data, bot.window_start())
+        _cache_put(data)
         return data
     finally:
         _refreshing.release()
@@ -710,6 +880,9 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         path = u.path
+        # Block dotfiles / hidden/sensitive paths
+        if any(part.startswith('.') for part in path.split('/')):
+            return self._json({"error": "not found"}, 404)
         if path == "/api/status":
             return self._json(status_snapshot(force="force=1" in u.query))
         if path == "/api/stream":
@@ -727,8 +900,21 @@ class Handler(SimpleHTTPRequestHandler):
             self.path = "/index.html"
         return super().do_GET()
 
+    def end_headers(self):
+        # Basic hardening for local personal-use server.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        super().end_headers()
+
     def do_POST(self):
         path = urlparse(self.path).path
+        # Optional local control token (set APP_CONTROL_TOKEN in .env to enable).
+        if APP_CONTROL_TOKEN:
+            got = self.headers.get("X-App-Token", "")
+            if got != APP_CONTROL_TOKEN:
+                return self._json({"error": "unauthorized"}, 401)
         try:
             if path == "/api/bot/start":
                 out = start_bot()

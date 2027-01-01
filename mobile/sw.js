@@ -1,7 +1,7 @@
 // App-shell cache only. API calls (/api/*) always go to the network so
 // prices and P&L are never stale. Bump VERSION when the shell changes.
-const VERSION = "btc5m-v46";
-const SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
+const VERSION = "btc5m-v72";
+const SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/assets/theme-bg.jpg", "/assets/waan-brand.png", "/assets/waan-logo.png"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

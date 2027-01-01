@@ -4,3 +4,7 @@ STOP
 .env
 android-app/build-local/
 mobile/BTC5mBot-debug.apk
+*.bak
+*.bak2
+.env.backup
+.env.paperbak

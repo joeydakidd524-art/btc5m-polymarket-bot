@@ -26,10 +26,15 @@ PY2
 fi
 cp "$BOT/mobile/icon-192.png" "$WORK/assets/icon-192.png"
 cp "$BOT/mobile/apple-touch-icon.png" "$WORK/assets/apple-touch-icon.png"
+cp "$BOT/mobile/manifest.webmanifest" "$WORK/assets/manifest.webmanifest" 2>/dev/null || true
+cp "$BOT/mobile/sw.js" "$WORK/assets/sw.js" 2>/dev/null || true
+cp "$BOT/mobile/icon-512.png" "$WORK/assets/icon-512.png" 2>/dev/null || true
+mkdir -p "$WORK/assets/assets"
+cp -r "$BOT/mobile/assets/." "$WORK/assets/assets/" 2>/dev/null || true
 cp "$ROOT/offline.html" "$WORK/assets/offline.html"
 
 printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' \
-  '<resources><string name="app_name">BTC 5m Bot</string></resources>' > "$WORK/res/values/strings.xml"
+  '<resources><string name="app_name">WAAN</string></resources>' > "$WORK/res/values/strings.xml"
 
 cat > "$WORK/res/values/themes.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
@@ -95,7 +100,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
-/** BTC 5m Bot shell.
+/** WAAN shell.
  *  Auto-updates: loads remote server URL when baked/configured, falls back to
  *  bundled dashboard (assets/index.html) when offline. */
 public class MainActivity extends Activity {
@@ -283,10 +288,24 @@ aapt2 link -o "$WORK/app-unsigned.apk" --version-code 4 --version-name 1.3 -I "$
 KS="$OUT_DIR/debug.keystore"
 if [ ! -f "$KS" ]; then
   keytool -genkeypair -keystore "$KS" -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass android -keypass android -dname "CN=Android Debug,O=BTC 5m Bot,C=US" >/dev/null 2>&1
+    -storepass android -keypass android -dname "CN=Android Debug,O=WAAN,C=US" >/dev/null 2>&1
 fi
 zipalign -f -p 4 "$WORK/app-unsigned.apk" "$WORK/app-aligned.apk"
 apksigner sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
   --out "$OUT_DIR/BTC5mBot-debug.apk" "$WORK/app-aligned.apk"
 apksigner verify --print-certs "$OUT_DIR/BTC5mBot-debug.apk" | head -3
 echo "Built: $OUT_DIR/BTC5mBot-debug.apk"
+
+# Auto-install: if adb is available and a device is attached, install the APK.
+ADB="${ADB:-}"
+if [ -z "$ADB" ]; then
+  for d in /data/user/0/ai.antigem/files/usr/bin/adb /usr/bin/adb /data/user/adb; do
+    if [ -x "$d" ]; then ADB="$d"; break; fi
+  done
+fi
+if [ -n "$ADB" ] && [ -x "$ADB" ] && "$ADB" devices 2>/dev/null | awk 'NR>1 && $2=="device"{found=1} END{exit !found}'; then
+  echo "Installing via adb..."
+  "$ADB" install -r "$OUT_DIR/BTC5mBot-debug.apk" && echo "Auto-install done." || echo "Auto-install failed (non-fatal)."
+else
+  echo "No adb/device attached; skipping auto-install."
+fi

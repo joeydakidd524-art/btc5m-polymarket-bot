@@ -13,8 +13,9 @@ Extracted market facts (docs.polymarket.us, verified live 2026-12-28):
   GET gateway.polymarket.us/v1/asset-prices/history?assets=crypto:btc&bucket=ASSET_PRICE_BUCKET_1S
 - Taker fee = theta * C * p * (1-p). Polymarket US crypto taker theta is tiered
   (0.11 down to 0.0695); the market object carries feeCoefficient (preferred).
-  API-only promo thru 2026-12-31: 70% of taker fees rebated (net = gross*0.30).
-  Manual taker rebate tiers (US) are 3%-30% by qualifying volume. Configure via
+  2027: 70% API taker rebate promo ended 2026-12-31. Taker rebates are now
+  volume-tiered by trailing 30-day taker volume (Tier 1 <$250k 0% up to
+  Tier 6 $50M+ 30%). Default assumes Tier 1 (0%). Configure via
   POLYMARKET_TAKER_THETA_DEFAULT / POLYMARKET_TAKER_REBATE_PCT /
   POLYMARKET_FEE_REBATE_MODE env vars. We size conservatively with gross fee
   and credit rebate only in paper P&L.
@@ -81,6 +82,7 @@ MAX_STAKE_UNDER_1MIN = float(os.environ.get("MAX_STAKE_UNDER_1MIN", "0.10"))  # 
 # Trading per window control
 TRADES_PER_5MIN_WINDOW = int(os.environ.get("TRADES_PER_5MIN_WINDOW", "1"))  # Exactly 1 trade per 5-min window
 trades_this_window = 0  # Counter: trades executed in current 5m window
+trades_window_start = None  # Timestamp of current 5m window start
 
 # Entry window timing: 4 minutes (240s) to enter; last minute no new trades
 ENTRY_WINDOW_SECONDS = int(os.environ.get("ENTRY_WINDOW_SECONDS", "240"))  # 4 minutes
@@ -94,36 +96,18 @@ HISTORICAL_CONFIDENCE_DECAY = float(os.environ.get("HISTORICAL_CONFIDENCE_DECAY"
 if A_MIN_STAKE_USD < 1.00:
     A_MIN_STAKE_USD = 1.00
 
-# High-certainty "sweep / loose change" lane (separate from Strategy A $1-target).
-# Targets 94-99% near-expiry positions; one trade per 5m window when possible.
-SWEEP_ENABLED = os.environ.get("SWEEP_ENABLED", "1") == "1"
-SWEEP_FORCE_EVERY_WINDOW = os.environ.get("SWEEP_FORCE_EVERY_WINDOW", "0") == "1"
-SWEEP_MIN_STAKE_USD = float(os.environ.get("SWEEP_MIN_STAKE_USD", "3.00"))
-SWEEP_MAX_STAKE_USD = float(os.environ.get("SWEEP_MAX_STAKE_USD", "10.00"))
-SWEEP_MAX_PRICE = float(os.environ.get("SWEEP_MAX_PRICE", "0.995"))
-SWEEP_MIN_TRUE_PROB = float(os.environ.get("SWEEP_MIN_TRUE_PROB", "0.55" if SWEEP_FORCE_EVERY_WINDOW else "0.94"))
-SWEEP_MIN_NET_PROFIT_PER_CONTRACT = float(os.environ.get("SWEEP_MIN_NET_PROFIT_PER_CONTRACT", "0.001"))
-SWEEP_MAX_SPREAD = float(os.environ.get("SWEEP_MAX_SPREAD", "0.03"))
-SWEEP_MIN_REMAINING_S = int(os.environ.get("SWEEP_MIN_REMAINING_S", "8"))
-SWEEP_MAX_REMAINING_S = int(os.environ.get("SWEEP_MAX_REMAINING_S", "120"))
-SWEEP_BUFFER_SIGMA = float(os.environ.get("SWEEP_BUFFER_SIGMA", "2.0"))
-SWEEP_BUFFER_USD = float(os.environ.get("SWEEP_BUFFER_USD", "8.0"))
-SWEEP_MIN_BUFFER_BPS = float(os.environ.get("SWEEP_MIN_BUFFER_BPS", "3.0"))  # distance vs PTB in bps
-_SWEEP_PEAK = {}  # window_start -> best candidate
 
-# Learning probe: when A confidence gate blocks, take a tiny model-direction
-# trade so the bot keeps collecting outcome data. Paper-first by default.
-LEARNING_PROBE_ENABLED = os.environ.get("LEARNING_PROBE_ENABLED", "1") == "1"
-LEARNING_PROBE_LIVE = os.environ.get("LEARNING_PROBE_LIVE", "0") == "1"
-LEARNING_PROBE_MAX_STAKE_USD = float(os.environ.get("LEARNING_PROBE_MAX_STAKE_USD", "0.50"))
-LEARNING_PROBE_MIN_PROB = float(os.environ.get("LEARNING_PROBE_MIN_PROB", "0.55"))
-_PROBE_PEAK = {}  # window_start -> {"conf": float, "remaining_s": int}
+# Confidence requirement override (paper/learning mode): force the minimum
+# required confidence so the bot trades more eagerly while learning.
+# Set e.g. CONFIDENCE_REQ_OVERRIDE=0.60 to allow trades with conf >= 0.60.
+CONFIDENCE_REQ_OVERRIDE = os.environ.get("CONFIDENCE_REQ_OVERRIDE", "").strip() or None
+
 # Full-window trading: no fixed "35s only" lock. The bot may evaluate the whole
 # 5-minute chart and take a paper trade any time confidence (backed by historical
 # self-learning data) clears the bar for the remaining time. Early = needs more
 # evidence; late = still allowed but never forced.
 TRADE_REMAINING_MIN = 10        # seconds left: stop trading in the final chaotic seconds
-TRADE_REMAINING_MAX = 290       # ~10s after window open: full 5-minute picture allowed
+TRADE_REMAINING_MAX = 290       # full 5-minute window: bot may trade any time confidence is strong enough
 FIRST_MINUTE_REMAINING_S = 240  # t=1:00 elapsed: first-minute learn snapshot
 VERDICT_LOCK_REMAINING_S = 35   # legacy field kept for API compat; no hard lock gate
 LEARNED_TUNING_MIN_HOLDOUT = 60 # out-of-sample windows before edge/sizing tuning activates
@@ -135,11 +119,15 @@ MIN_SIGMA_PROJ = 10.00          # USD floor for projected-settlement sigma.
                                 # until logged calibration justifies lowering.
 # Fee model (Polymarket US). Market feeCoefficient is preferred when present.
 TAKER_THETA_DEFAULT = float(os.environ.get("POLYMARKET_TAKER_THETA_DEFAULT", "0.0695"))
-# Taker rebate % of gross taker fees. US API promo = 0.70 (70%) through 2026-12-31.
-# Manual taker tiers are 0.03..0.30 by qualifying volume; set 0 for no rebate.
-TAKER_FEE_REBATE_PCT = float(os.environ.get("POLYMARKET_TAKER_REBATE_PCT", "0.70"))
+# Taker rebate % of gross taker fees (Polymarket US).
+# 2027 (docs.polymarket.us/fees): 70% API promo ended 2026-12-31 (no extension posted).
+# Taker rebates are now volume-tiered by trailing 30-day taker volume (paid daily):
+#   Tier 1 <$250k 0%, Tier 2 $250k-$999k 3%, Tier 3 $1M-$9.99M 5%,
+#   Tier 4 $10M-$24.99M 10%, Tier 5 $25M-$49.99M 15%, Tier 6 $50M+ 30%.
+# Default = 0% (Tier 1) for small accounts. Override with POLYMARKET_TAKER_REBATE_PCT.
+TAKER_FEE_REBATE_PCT = float(os.environ.get("POLYMARKET_TAKER_REBATE_PCT", "0.0"))
 REBATE_KEEP = max(0.0, min(1.0, 1.0 - TAKER_FEE_REBATE_PCT))  # gross-fee fraction you pay
-FEE_REBATE_MODE = os.environ.get("POLYMARKET_FEE_REBATE_MODE", "us_api_promo_70pct")
+FEE_REBATE_MODE = os.environ.get("POLYMARKET_FEE_REBATE_MODE", "us_taker_volume_tier_2027_tier1_0pct")
 POLL_SECONDS = 5
                                # this × the median vol of the series
 CONFIDENCE_MIN_SAMPLES = 30     # min horizon/bucket samples before confidence is "proven"
@@ -497,7 +485,7 @@ def size_for_target(price_paid, theta_gross, target_usd=TARGET_PROFIT):
 
 
 def size_for_fixed_stake(price_paid, theta_gross, max_stake_usd):
-    """Fixed-stake sizing for high-certainty sweep trades (loose change).
+    """Fixed-stake sizing.
     Returns (contracts, gross_stake, net_profit_per_contract) or None."""
     if price_paid is None or not (0.0 < price_paid < 1.0):
         return None
@@ -656,34 +644,33 @@ _LIVE_BAL_CACHE = {"usd": None, "ts": 0.0}
 
 
 def get_live_available_balance_usd_cached(max_age_s=30):
-    """Cached live balance lookup (for trade selection sizing)."""
+    """Available balance for trade selection sizing.
+
+    Same source logic for paper and live: use real balance when live+keys are
+    available; otherwise use PAPER_BANKROLL_USD so paper sizing matches live.
+    """
     now = time.time()
     c = _LIVE_BAL_CACHE
     if c.get("ts") and (now - float(c["ts"])) < max_age_s:
         return c.get("usd")
+    paper_usd = float(os.environ.get("PAPER_BANKROLL_USD", "11"))
     if os.environ.get("POLYMARKET_LIVE_TRADING") != "1":
-        c.update({"usd": None, "ts": now})
-        return None
+        c.update({"usd": paper_usd, "ts": now})
+        return paper_usd
     try:
         from polymarket_us import PolymarketUS
         if not (os.environ.get("POLYMARKET_KEY_ID") and os.environ.get("POLYMARKET_SECRET_KEY")):
-            # Fall back to paper bankroll when SDK not configured (force micro-live mode)
-            if os.environ.get("FORCE_MICRO_LIVE") == "1":
-                c.update({"usd": float(os.environ.get("PAPER_BANKROLL_USD", "34")), "ts": now})
-                return c["usd"]
-            c.update({"usd": None, "ts": now})
-            return None
+            c.update({"usd": paper_usd, "ts": now})
+            return c["usd"]
         client = PolymarketUS(key_id=os.environ["POLYMARKET_KEY_ID"], secret_key=os.environ["POLYMARKET_SECRET_KEY"])
         usd = get_available_balance_usd(client)
+        if usd is None:
+            usd = paper_usd
         c.update({"usd": usd, "ts": now})
         return usd
     except Exception:
-        # Fall back to paper bankroll when SDK fails (force micro-live mode)
-        if os.environ.get("FORCE_MICRO_LIVE") == "1":
-            c.update({"usd": float(os.environ.get("PAPER_BANKROLL_USD", "34")), "ts": now})
-            return c["usd"]
-        c.update({"usd": None, "ts": now})
-        return None
+        c.update({"usd": paper_usd, "ts": now})
+        return paper_usd
 
 
 def get_available_balance_usd(client):
@@ -757,7 +744,6 @@ def cashout_live_positions(client=None):
     take_profit_pct = float(os.environ.get("LIVE_CASHOUT_PROFIT_PCT", "0.25"))  # +25% (secondary)
     take_profit_min = float(os.environ.get("LIVE_CASHOUT_MIN_PROFIT_USD", "0.20"))  # min percentage-based
     take_profit_abs = float(os.environ.get("CASHOUT_PROFIT_ABSOLUTE_USD", "0.50"))  # +50c absolute (primary)
-    sweep_take_profit_pct = float(os.environ.get("SWEEP_CASHOUT_PROFIT_PCT", "0.10"))  # +10% for sweep
     checked = cashed = 0
     changed = False
     for p in positions:
@@ -773,7 +759,7 @@ def cashout_live_positions(client=None):
         slug = p.get("marketSlug")
         qty = float(p.get("quantity") or 0)
         entry = float(p.get("entry_price") or 0)
-        pos_take_profit_pct = sweep_take_profit_pct if p.get("strategy") == "A_sweep_high_certainty" else take_profit_pct
+        pos_take_profit_pct = take_profit_pct
         if not slug or qty <= 0 or entry <= 0:
             continue
         try:
@@ -818,16 +804,20 @@ def cashout_live_positions(client=None):
         late_sec = int(os.environ.get("LIVE_CASHOUT_LATE_SEC", "75"))
         late_min_profit = float(os.environ.get("LIVE_CASHOUT_LATE_MIN_PROFIT_PCT", "0.10"))
         reason = None
-        # Take profit: absolute profit first, then percentage-based
+        # Take profit: cash out on ANY positive profit to lock in gains
+        # and prevent reversals from wiping them out.
+        # Primary target (for reason attribution): 50¢ absolute.
         take_profit_abs = float(os.environ.get("CASHOUT_PROFIT_ABSOLUTE_USD", "0.50"))
-        if profit_usd >= take_profit_abs:
-            take_profit_reason = "absolute_50c_profit"
+        if profit_usd > 0:
+            # Any positive profit triggers cashout to lock in gains
+            if profit_usd >= take_profit_abs:
+                reason = "absolute_50c_profit"
+            else:
+                reason = "small_positive_profit"
         elif profit_pct >= pos_take_profit_pct:
-            take_profit_reason = "percentage_based"
+            reason = "percentage_based"
         else:
             continue
-        if reason is None:
-            reason = "target_profit"
         record_reason = reason
         # place sell IOC
         try:
@@ -1055,13 +1045,12 @@ def send_order(order, client=None, log_path=None):
         return {"id": "BLOCKED-<micro-live-guard>", "dry": True, "blocked": reason}
 
     # Best-line execution: fetch fresh BBO, cross the ask for IOC fill,
-    # but cap overpayment. Sweep gets slightly more room (high certainty).
+    # but cap overpayment.
     # Self-learning: adapt slippage/retry from real Polymarket order outcomes.
-    is_sweep = (order.get("strategy") == "A_sweep_high_certainty") or bool(order.get("sweep"))
     ex_learn = load_execution_learning()
     rec = (ex_learn or {}).get("recommended") or {}
     default_slip = float(rec.get("slippage", 0.03))
-    default_max = float(rec.get("max_slippage_sweep" if is_sweep else "max_slippage_a", 0.10 if is_sweep else 0.08))
+    default_max = float(rec.get("max_slippage_a", 0.08))
     base_slip = float(os.environ.get("POLYMARKET_LIVE_SLIPPAGE", str(default_slip)))
     max_slip = float(os.environ.get("POLYMARKET_LIVE_MAX_SLIPPAGE", str(default_max)))
     if ex_learn:
@@ -1082,8 +1071,8 @@ def send_order(order, client=None, log_path=None):
             bid, ask = get_bid_ask({"slug": order["marketSlug"], "bestBidQuote": None, "bestAskQuote": None})
             bbo_source = "fallback"
         spread = (ask - bid) if (bid is not None and ask is not None) else None
-        # Adaptive buffer: cross spread + cushion, larger for sweep/wide spread.
-        buf = 0.04 + ((spread or 0.0) * 0.7) + (0.02 if is_sweep else 0.0)
+        # Adaptive buffer: cross spread + cushion.
+        buf = 0.04 + ((spread or 0.0) * 0.7)
         buf = min(0.12, max(0.04, buf))
         if order["side"] == "YES" and ask is not None:
             side_ask = ask
@@ -1232,11 +1221,9 @@ def send_order(order, client=None, log_path=None):
             record["retries"] = retries
             record["retry_count"] = len(retries)
 
-    # NEW: Increment trade counter for this 5-minute window
-    global trades_this_window
-    if record.get("fill_note") == "filled":
-        trades_this_window += 1
-        debug["trades_this_window"] = trades_this_window
+    # Trade counter is incremented in _add_a when a trade is selected,
+    # not only when the order is filled. This ensures 1 trade per window
+    # applies to paper/dry trades as well.
 
     _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
     return {**(resp or {}), "dry": False, "order_id": record.get("final_order_id") or record.get("order_id"), "order_state": record.get("order_state"), "fill_note": record.get("fill_note")}
@@ -1613,324 +1600,6 @@ def market_risk_context(candles, now=None, whale_flow=None, depth=None):
             "whale_flow": whale_flow}
 
 
-def learning_probe_signal(debug, market):
-    """Tiny model-direction probe when A doesn't qualify. For learning/data.
-
-    No fixed entry time: tracks best confidence during the 5-minute window and
-    only emits in the late decision window using the side that was most confident.
-    """
-    if not LEARNING_PROBE_ENABLED:
-        return None
-    if os.environ.get("POLYMARKET_LIVE_TRADING") == "1" and not LEARNING_PROBE_LIVE:
-        return None
-    rem = debug.get("remaining_s")
-    fair_up = debug.get("fair_up")
-    ask_yes = debug.get("ask_yes")
-    bid_yes = debug.get("bid_yes")
-    ptb = debug.get("priceToBeat")
-    if rem is None or ptb is None or fair_up is None:
-        return None
-    if ask_yes is None and bid_yes is None:
-        return None
-    # Track peak confidence seen this window (most confident point, no fixed time).
-    ws = debug.get("window_start")
-    conf = float(debug.get("confidence") or 0.0)
-    side_now = "YES" if fair_up >= 0.5 else "NO"
-    true_prob_now = fair_up if side_now == "YES" else (1.0 - fair_up)
-    state = _PROBE_PEAK.get(ws) or {"best_conf": -1.0, "best_side": side_now, "best_prob": true_prob_now, "best_rem": rem}
-    if conf > float(state.get("best_conf", -1.0)):
-        state.update({"best_conf": conf, "best_side": side_now, "best_prob": true_prob_now, "best_rem": rem})
-    # keep latest prices/fair for execution
-    state["last_fair_up"] = fair_up
-    state["last_ask_yes"] = ask_yes
-    state["last_bid_yes"] = bid_yes
-    state["last_conf"] = conf
-    state["last_rem"] = rem
-    if ws is not None:
-        _PROBE_PEAK[ws] = state
-        # bounded memory
-        for k in [k for k in _PROBE_PEAK.keys() if isinstance(k, int) and k < ws - 900]:
-            _PROBE_PEAK.pop(k, None)
-
-    # Decision window: no fixed entry time. Wait for peak confidence seen in-window,
-    # then enter once confidence dips from peak (or very late safety).
-    # Safer active mode: one small probe per window, but avoid early/weak entries.
-    # Allow earlier window (more activity) while keeping edge/price/conf guards below.
-    if rem > 210:
-        return None
-    if rem < 8:
-        return None
-    best_conf = float(state.get("best_conf", 0.0))
-    if conf >= best_conf - 0.005:
-        # still at/near peak confidence; wait unless we're in final safety window
-        if rem > 15:
-            return None
-    # else: confidence has dropped from peak -> take the best-observed moment now
-
-    # Use best side seen during window, but execute at CURRENT price.
-    side = state.get("best_side") or side_now
-    if side == "YES":
-        paid = ask_yes
-        true_prob = fair_up
-    else:
-        paid = (1.0 - bid_yes) if bid_yes is not None else None
-        true_prob = 1.0 - fair_up
-    if paid is None or true_prob < LEARNING_PROBE_MIN_PROB:
-        # fallback to current side
-        side = side_now
-        if side == "YES":
-            paid = ask_yes
-            true_prob = fair_up
-        else:
-            paid = (1.0 - bid_yes) if bid_yes is not None else None
-            true_prob = 1.0 - fair_up
-    if paid is None or true_prob < LEARNING_PROBE_MIN_PROB:
-        return None
-    if paid <= 0 or paid >= 1:
-        return None
-    # Avoid weak/negative-edge probes (caused avoidable same-window losses).
-    edge = true_prob - paid
-    min_edge = 0.0
-    if conf < 0.65:
-        min_edge = 0.02
-    if edge < min_edge:
-        return None
-    # Avoid expensive probes unless confidence is strong.
-    if paid >= 0.80 and conf < 0.75:
-        return None
-    theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
-    sized = size_for_fixed_stake(paid, theta, LEARNING_PROBE_MAX_STAKE_USD)
-    if not sized:
-        return None
-    contracts, gross_stake, net_profit_pc = sized
-    return {
-        "strategy": "A_learning_probe",
-        "side": side,
-        "paid_price": paid,
-        "fair_prob": true_prob,
-        "edge": round(edge, 6),
-        "contracts": contracts,
-        "gross_stake": gross_stake,
-        "theta_gross": theta,
-        "target_profit_usd": None,
-        "net_profit_per_contract": round(net_profit_pc, 6),
-        "confidence": debug.get("confidence"),
-        "confidence_required": debug.get("confidence_required"),
-        "horizon": horizon_bucket(rem),
-        "remaining_s": rem,
-        "market_risk": debug.get("market_risk"),
-        "forced_learning_trade": True,
-        "learning_probe": True,
-        "probe_best_conf": round(float(state.get("best_conf", 0.0)), 4),
-        "probe_best_side": state.get("best_side"),
-    }
-
-
-def sweep_signals(debug, market, learned=None):
-    """Last-minute "Sweep": automated high-certainty BUY/SELL.
-
-    Goal (user intent): in the final minute of a 5m window (60s down to ~8s),
-    when the model/market indicates a near-guaranteed outcome (>=94-95%+),
-    take the obvious side automatically (one sweep per window).
-
-    Safety: only fires when price is on the correct side of priceToBeat, with
-    spread/size/probability guards and self-correction from past sweep losses.
-    """
-    if not SWEEP_ENABLED:
-        return []
-    rem = debug.get("remaining_s")
-    if rem is None or rem < SWEEP_MIN_REMAINING_S or rem > SWEEP_MAX_REMAINING_S:
-        return []
-    ptb = debug.get("priceToBeat")
-    fair_up = debug.get("fair_up")
-    ask_yes = debug.get("ask_yes")
-    bid_yes = debug.get("bid_yes")
-    sigma = debug.get("sigma_used") or debug.get("sigma_projected_raw")
-    diff = debug.get("diff_vs_published_ptb")
-    if diff is None:
-        diff = debug.get("diff_vs_series_pre")
-    conf = debug.get("confidence")
-    cur = debug.get("current_brti")
-    tap = debug.get("time_above_ptb_frac")
-    ws = debug.get("window_start")
-    if ptb is None or fair_up is None or diff is None or cur is None:
-        debug["sweep_skip"] = "missing_data"
-        return []
-
-    # Sweep is a last-minute mode: evaluate in the final minute.
-    final_minute_window = rem <= 60
-    strong_94 = (max(fair_up, 1.0 - fair_up) >= 0.94) or (
-        (ask_yes is not None and ask_yes >= 0.94) or
-        (bid_yes is not None and (1.0 - bid_yes) >= 0.94))
-    # Don't fight extreme chaos unless the signal is already a clear 94%+ lock.
-    if (debug.get("market_risk") == "high" or debug.get("cascade_risk") == "high") and not (final_minute_window and (strong_94 or SWEEP_FORCE_EVERY_WINDOW)):
-        debug["sweep_skip"] = "high_risk"
-        return []
-
-    theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
-    if ask_yes is not None and bid_yes is not None:
-        spread = ask_yes - bid_yes
-        if spread < 0 or spread > SWEEP_MAX_SPREAD:
-            debug["sweep_skip"] = "spread"
-            return []
-
-    learned = learned or {}
-    loss_patterns = learned.get("loss_patterns") or {}
-    extra_prob = 0.0
-    extra_buf = 0.0
-    for side_name in ("YES", "NO"):
-        lp = loss_patterns.get(f"A_sweep_high_certainty:{horizon_bucket(rem)}:{side_name}") or {}
-        if (lp.get("n") or 0) >= 1:
-            extra_prob = max(extra_prob, 0.003)
-            extra_buf = max(extra_buf, 8.0)
-        if (lp.get("n") or 0) >= 2:
-            extra_prob = max(extra_prob, 0.01)
-            extra_buf = max(extra_buf, 20.0)
-
-    sigma_v = max(float(sigma or 0.0), 1.0)
-    buf = max(SWEEP_BUFFER_USD + extra_buf, (SWEEP_BUFFER_SIGMA * sigma_v) + extra_buf)
-    bps = abs(float(diff)) / max(float(ptb), 1.0) * 10000.0
-
-    # Evaluate both sides and keep the best qualifying near-certain candidate.
-    candidates = []
-    # Fallback executable/limit price when ask is missing.
-    outcome_yes = None
-    try:
-        ops = market.get("outcomePrices") or []
-        if ops:
-            outcome_yes = float(ops[0])
-    except Exception:
-        outcome_yes = None
-    yes_buy = ask_yes if ask_yes is not None else (outcome_yes if (outcome_yes is not None and outcome_yes >= 0.85) else bid_yes)
-    no_buy = (1.0 - bid_yes) if bid_yes is not None else ((1.0 - outcome_yes) if outcome_yes is not None else None)
-    sides = []
-    if yes_buy is not None:
-        sides.append(("YES", fair_up, yes_buy))
-    if no_buy is not None:
-        sides.append(("NO", 1.0 - fair_up, no_buy))
-
-    for side, true_prob, paid in sides:
-        if paid is None or paid <= 0 or paid > SWEEP_MAX_PRICE:
-            continue
-        min_prob = min(0.9995, SWEEP_MIN_TRUE_PROB + extra_prob)
-        # "Guaranteed" last-minute lock: 94%+ model prob OR market already priced 94%+ in the last minute.
-        final_minute_lock = (rem <= 60 and (true_prob >= 0.94 or paid >= 0.94 or SWEEP_FORCE_EVERY_WINDOW))
-        market_implied = paid >= 0.96 and rem <= 75
-        effective_min_prob = min_prob if not market_implied else min(min_prob, 0.93)
-        if true_prob < effective_min_prob and not final_minute_lock:
-            continue
-
-        # Must be on the correct side of the live price-vs-PTB line.
-        if side == "YES" and cur < ptb:
-            continue
-        if side == "NO" and cur > ptb:
-            continue
-
-        # Before the last-minute lock, require stronger distance/time-above confirmation.
-        if not final_minute_lock:
-            if bps < (SWEEP_MIN_BUFFER_BPS + (1.0 if extra_buf else 0.0)):
-                continue
-            if side == "YES":
-                if diff < buf or cur < ptb + max(3.0, sigma_v * 0.25):
-                    continue
-                if tap is not None and tap < 0.70:
-                    continue
-            else:
-                if diff > -buf or cur > ptb - max(3.0, sigma_v * 0.25):
-                    continue
-                if tap is not None and tap > 0.30:
-                    continue
-            if true_prob < 0.98 and rem > 60 and not market_implied:
-                continue
-            if paid < 0.85:
-                continue
-
-        sweep_cap = SWEEP_MAX_STAKE_USD
-        if available_usd is not None:
-            sweep_cap = min(sweep_cap, max(0.0, float(available_usd) - 0.05))
-        sweep_stake = max(SWEEP_MIN_STAKE_USD, min(sweep_cap, SWEEP_MAX_STAKE_USD))
-        if sweep_cap < SWEEP_MIN_STAKE_USD:
-            continue
-        sized = size_for_fixed_stake(paid, theta, sweep_stake)
-        if not sized:
-            continue
-        contracts, gross_stake, net_profit_pc = sized
-        if net_profit_pc < SWEEP_MIN_NET_PROFIT_PER_CONTRACT:
-            continue
-        p_conservative = max(0.0, min(1.0, true_prob - 0.003))
-        expected_net = round(contracts * (p_conservative * net_profit_pc - (1.0 - p_conservative) * (paid + fee_per_contract(paid, theta, rebate=True))), 4)
-        if expected_net <= 0 and not final_minute_lock:
-            debug["sweep_skip"] = "ev_not_positive"
-            continue
-
-        score = (true_prob * 1000) + (bps * 0.1) + (net_profit_pc * 10) - (paid * 2)
-        # Prefer the clearest late lock when probabilities are similar.
-        if final_minute_lock:
-            score += 5
-        if rem <= 30:
-            score += 2
-        candidates.append({
-            "strategy": "A_sweep_high_certainty",
-            "side": side, "paid_price": paid, "fair_prob": true_prob,
-            "edge": round(true_prob - paid, 6), "contracts": contracts,
-            "gross_stake": gross_stake, "theta_gross": theta,
-            "target_profit_usd": None,
-            "net_profit_per_contract": round(net_profit_pc, 6),
-            "expected_net_usd": expected_net, "confidence": conf,
-            "confidence_required": min_prob, "horizon": horizon_bucket(rem),
-            "remaining_s": rem, "market_risk": debug.get("market_risk"),
-            "forced_learning_trade": False, "sweep": True,
-            "sweep_mode": "last_minute_guaranteed",
-            "sweep_buffer_usd": round(buf, 3), "sweep_bps": round(bps, 3),
-            "_score": score,
-        })
-
-    if not candidates:
-        debug["sweep_skip"] = debug.get("sweep_skip") or "no_candidate"
-        st = _SWEEP_PEAK.get(ws) or {}
-        debug["sweep_best_seen"] = (st.get("best") or {}).get("fair_prob")
-        return []
-
-    best = max(candidates, key=lambda x: x["_score"])
-    # Track best candidate over the window (one automated sweep per 5m window).
-    st = _SWEEP_PEAK.get(ws) or {}
-    if (not st.get("best")) or best["_score"] >= float(st.get("score", -1e9)):
-        st = {"best": best, "score": best["_score"], "best_rem": rem}
-    st["last_rem"] = rem
-    if ws is not None:
-        _SWEEP_PEAK[ws] = st
-        for k in [k for k in list(_SWEEP_PEAK.keys()) if isinstance(k, int) and k < ws - 900]:
-            _SWEEP_PEAK.pop(k, None)
-
-    chosen = st.get("best")
-    if not chosen:
-        return []
-
-    chosen_prob = float(chosen.get("fair_prob") or 0)
-    chosen_price = float(chosen.get("paid_price") or 0)
-    is_98_99 = chosen_prob >= 0.98
-    is_94_97 = 0.94 <= chosen_prob < 0.98
-    high_price = chosen_price >= 0.96
-    final_minute_lock = rem <= 60 and (chosen_prob >= 0.94 or high_price or SWEEP_FORCE_EVERY_WINDOW)
-
-    # Last-minute Sweep rule:
-    # - 60s..31s: take 98/99% or market-priced 96c+ lockups immediately.
-    # - 30s..8s:  take any 94%+ guaranteed lock (this is the "guaranteed" sweep window).
-    if not final_minute_lock:
-        return []
-    if rem > 30 and not (is_98_99 or high_price or SWEEP_FORCE_EVERY_WINDOW):
-        # 94-97% waits for the late "guaranteed" window (<=30s left) unless it's already 98/99%.
-        debug["sweep_wait"] = f"94_97_wait_late_window rem={rem}s prob={chosen_prob:.3f}"
-        return []
-
-    chosen = dict(chosen)
-    chosen.pop("_score", None)
-    chosen["remaining_s"] = rem
-    chosen["horizon"] = horizon_bucket(rem)
-    debug["sweep_selected"] = {"side": chosen.get("side"), "prob": chosen_prob, "rem": rem}
-    return [chosen]
-
-
 def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_context=None, available_usd=None):
     """Pure-ish decision for one poll. Returns (signals, debug_dict).
 
@@ -1955,6 +1624,17 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
         debug["reason"] = "no priceToBeat or no BRTI candles yet"
         return signals, debug
     debug.update(proj)
+    # Data freshness guard (pre-trade validation / "middle office" check):
+    # do not trade on stale BRTI/market data.
+    last_candle_ts = max((int(c.get("timestamp") or 0) for c in candles), default=0)
+    data_age_s = max(0, int(now) - last_candle_ts) if last_candle_ts else None
+    debug["data_age_s"] = data_age_s
+    if data_age_s is None or data_age_s > 120:
+        debug["reason"] = f"stale_or_missing_BRTI_data(age_s={data_age_s})"
+        return signals, debug
+    if bid is None and ask is None:
+        debug["reason"] = "missing_market_prices"
+        return signals, debug
     min_abs_diff = max(1.0, MIN_ABS_DIFF_FRAC * ptb)
     learned = learned or {}
     sigma_mult = min(1.8, max(0.7, float(learned.get("sigma_multiplier") or 1.0)))
@@ -2009,6 +1689,10 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             debug[f"edge_{side}"] = round(fair - paid, 4)
         conf, conf_reason = trade_confidence(debug, learned, remaining)
         req = required_confidence(remaining, learned, regime=regime)
+        # Setup classification (for learning): continuation = trading with the
+        # current tape/momentum; countertrend = trying to catch a reversal.
+        # We log this but do NOT block trades in paper/learning mode (and we
+        # never re-enter a window after 1 trade).
         # External market-move context (Binance spot/futures/depth). CONTEXT ONLY:
         # does not change Polymarket/BRTI settlement signal or trade decisions.
         ctx = market_context or market_risk_context(candles, now=now)
@@ -2036,72 +1720,83 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                       "horizon": horizon_bucket(remaining),
                       "regime": regime})
 
-        def _add_a(side, fair, paid, forced=False):
+        def _log_candidate(side, fair, paid, edge, status, reason, extra=None):
+            try:
+                row = {
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "market_slug": market.get("slug"),
+                    "window_start": start,
+                    "strategy": "A_projection",
+                    "side": side,
+                    "paid_price": paid,
+                    "fair_prob": fair,
+                    "fair_up": fair_up,
+                    "edge": edge,
+                    "confidence": conf,
+                    "confidence_required": req,
+                    "remaining_s": remaining,
+                    "horizon": horizon_bucket(remaining),
+                    "setup_type": debug.get("setup_type"),
+                    "market_risk": ctx.get("risk_level"),
+                    "bid": bid,
+                    "ask": ask,
+                    "spread": round((ask-bid), 4) if (isinstance(bid,(int,float)) and isinstance(ask,(int,float))) else None,
+                    "diff": diff,
+                    "ptb": ptb,
+                    "model_lean": "UP" if fair_up >= 0.55 else ("DOWN" if fair_up <= 0.45 else "NEUTRAL"),
+                    "status": status,
+                    "reason": reason,
+                }
+                if extra: row.update(extra)
+                _append_jsonl(LOG_DIR / "candidates.jsonl", row)
+            except Exception:
+                pass
+
+        def _add_a(side, fair, paid):
             edge = fair - paid
             spend_cap = MAX_STAKE_PER_WINDOW
             if available_usd is not None:
                 spend_cap = min(spend_cap, max(0.0, float(available_usd) - 0.05))
-            # NEW: Enforce exactly 1 trade per 5-minute window
-            global trades_this_window
-            now = int(time.time())
-            window_start_ts = (now // 300) * 300  # floor to 5-min window
-            age_in_window = now - window_start_ts
-            # Only allow trading during the first 4 minutes (240s) of each 5-min window
-            # Last minute (60s) has no new trades - respects the 4-minute entry timing
-            window_trading_open = age_in_window < ENTRY_WINDOW_SECONDS
+            # Enforce exactly 1 trade per 5-minute window (market window aligned)
+            global trades_this_window, trades_window_start
             # Reset counter at window start
-            if age_in_window < 1:  # At window boundary
+            if trades_window_start != start:
                 trades_this_window = 0
-            # Check if we've already traded in this window
+                trades_window_start = start
+            # HARD RULE: exactly 1 trade per 5-minute window.
+            # Once a trade is taken (and/or profit is banked), do NOT re-enter
+            # and do NOT chase reversals. Wait for the next 5-minute window.
             if trades_this_window >= TRADES_PER_5MIN_WINDOW:
-                debug["skip_trades"] = f"1 trade per window limit reached: {trades_this_window}/{TRADES_PER_5MIN_WINDOW}"
+                debug["skip_trades"] = f"1 trade per window limit reached ({trades_this_window}/{TRADES_PER_5MIN_WINDOW}) — wait for next 5-min window (no re-entry, no reversal chasing)"
                 return False
-            if forced:
-                # Forced learning trades use minimum size to limit downside.
-                contracts = 1.0
-                stake = round(contracts * max(0.01, min(paid, 0.99)), 2)
-                if stake <= 0 or stake > spend_cap:
-                    return False
-                sized = (contracts, stake)
-                planned_stake = stake
-            else:
-                # Dynamic risk sizing: sizes by confidence/edge up to $5/trade,
-                # but capped by window rules and historical confidence
-                conf_surplus = max(0.0, conf - req)
-                edge_surplus = max(0.0, edge - edge_floor)
-                strength = min(1.0, (conf_surplus / 0.20) * 0.6 + min(1.0, edge_surplus / 0.10) * 0.4)
-                # Apply historical confidence decay weight
-                hist_weight = learned.get("self_learning_health", {}).get("historical_weight", 1.0)
-                strength = strength * hist_weight
-                planned_stake = A_MIN_STAKE_USD + (A_MAX_STAKE_USD - A_MIN_STAKE_USD) * strength
-                planned_stake = min(spend_cap, max(A_MIN_STAKE_USD, planned_stake))
-                # If balance is tight, allow smaller stake down to $1.00 minimum.
-                if available_usd is not None and spend_cap < A_MIN_STAKE_USD:
-                    planned_stake = spend_cap
-                # Cap stake when remaining time < 1 minute (to limit exposure in final minute)
-                if remaining is not None and remaining < 60 and MAX_STAKE_UNDER_1MIN > 0:
-                    planned_stake = min(planned_stake, MAX_STAKE_UNDER_1MIN)
-                if planned_stake < 1.00:
-                    debug["skip_balance"] = f"available balance too low for A min ${A_MIN_STAKE_USD:.2f} (${available_usd:.2f})" if available_usd is not None else "stake below minimum"
-                    return False
-                sized = size_for_fixed_stake(paid, theta, planned_stake)
-                if not sized:
-                    return False
-                contracts, stake, net_profit_pc = sized
-                planned_stake = min(spend_cap, max(A_MIN_STAKE_USD, planned_stake))
-                # If balance is tight, allow smaller stake down to $1.00 minimum.
-                if available_usd is not None and spend_cap < A_MIN_STAKE_USD:
-                    planned_stake = spend_cap
-                # Cap stake when remaining time < 1 minute (to limit exposure in final minute)
-                if remaining is not None and remaining < 60 and MAX_STAKE_UNDER_1MIN > 0:
-                    planned_stake = min(planned_stake, MAX_STAKE_UNDER_1MIN)
-                if planned_stake < 1.00:
-                    debug["skip_balance"] = f"available balance too low for A min ${A_MIN_STAKE_USD:.2f} (${available_usd:.2f})" if available_usd is not None else "stake below minimum"
-                    return False
-                sized = size_for_fixed_stake(paid, theta, planned_stake)
-                if not sized:
-                    return False
-                contracts, stake, net_profit_pc = sized
+            # Full-window trading: trade any time confidence is strong enough.
+            # No time restriction within the window (only the normal 10s end guard).
+            window_trading_open = (remaining is not None and TRADE_REMAINING_MIN <= remaining <= TRADE_REMAINING_MAX)
+            if not window_trading_open:
+                return False
+            # Dynamic risk sizing: sizes by confidence/edge up to $5/trade,
+            # but capped by window rules and historical confidence
+            conf_surplus = max(0.0, conf - req)
+            edge_surplus = max(0.0, edge - edge_floor)
+            strength = min(1.0, (conf_surplus / 0.20) * 0.6 + min(1.0, edge_surplus / 0.10) * 0.4)
+            # Apply historical confidence decay weight
+            hist_weight = learned.get("self_learning_health", {}).get("historical_weight", 1.0)
+            strength = strength * hist_weight
+            planned_stake = A_MIN_STAKE_USD + (A_MAX_STAKE_USD - A_MIN_STAKE_USD) * strength
+            planned_stake = min(spend_cap, max(A_MIN_STAKE_USD, planned_stake))
+            # If balance is tight, allow smaller stake down to $1.00 minimum.
+            if available_usd is not None and spend_cap < A_MIN_STAKE_USD:
+                planned_stake = spend_cap
+            # Cap stake when remaining time < 1 minute (to limit exposure in final minute)
+            if remaining is not None and remaining < 60 and MAX_STAKE_UNDER_1MIN > 0:
+                planned_stake = min(planned_stake, MAX_STAKE_UNDER_1MIN)
+            if planned_stake < 1.00:
+                debug["skip_balance"] = f"available balance too low for A min ${A_MIN_STAKE_USD:.2f} (${available_usd:.2f})" if available_usd is not None else "stake below minimum"
+                return False
+            sized = size_for_fixed_stake(paid, theta, planned_stake)
+            if not sized:
+                return False
+            contracts, stake, net_profit_pc = sized
             signals.append({
                 "strategy": "A_projection", "side": side,
                 "paid_price": paid, "fair_prob": fair, "edge": edge,
@@ -2112,7 +1807,12 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 "horizon": horizon_bucket(remaining),
                 "remaining_s": remaining,
                 "market_risk": ctx.get("risk_level"),
-                "forced_learning_trade": forced})
+                "setup_type": debug.get("setup_type"),
+                "forced_learning_trade": False})
+            # NEW: Increment trade counter when a trade is selected
+            # (A_projection or forced learning), not only when filled.
+            # Counter is incremented only after the trade is actually appended/logged.
+            debug["trade_signal_selected"] = True
             return True
 
         picked = False
@@ -2121,6 +1821,19 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             edge = fair - paid
             agree = True if proj.get("recon_used") else \
                 (diff > 0) == (proj["projected_settlement"] - ptb > 0)
+            # Block opposite-side entries when model has a clear lean.
+            # Prevents reversal/long-shot chasing against projection (e.g. DOWN lean but buy YES).
+            model_up = fair_up >= 0.55
+            model_down = fair_up <= 0.45
+            opposite_side = (side == "YES" and model_down) or (side == "NO" and model_up)
+            if opposite_side:
+                reason = (
+                    f"blocked opposite-side entry: model {'UP' if model_up else 'DOWN'} "
+                    f"(fair_up {fair_up*100:.1f}%) but {side} @ {paid*100:.0f}c"
+                )
+                debug[f"skip_{side}"] = reason
+                _log_candidate(side, fair, paid, edge, "blocked", reason)
+                continue
             # Small-gap allowance: mid-priced entries (40-70c) with solid confidence
             # have been profitable; allow slightly smaller edge there.
             local_edge_floor = edge_floor
@@ -2137,6 +1850,8 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 value_mode = True
             if not (edge >= local_edge_floor and abs(diff) >= min_abs_diff
                     and agree and paid <= 0.85):
+                reason = f"edge/gate fail (edge={edge:.3f} floor={local_edge_floor:.3f} diff={abs(diff):.2f} agree={agree} paid={paid:.2f})"
+                _log_candidate(side, fair, paid, edge, "skipped", reason, {"edge_floor": local_edge_floor, "agree": agree})
                 continue
             local_req = req
             # Self-correct from actual losses: tighten when this bucket has repeated losses.
@@ -2150,6 +1865,20 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 if n >= 4 and pnl < 0:
                     local_req = max(local_req, req + 0.15)
             tap = time_above_ptb_frac
+            # Learning tag: continuation vs countertrend (reversal-chase).
+            # Recorded for analysis; does NOT override the 1-trade-per-window rule
+            # and does NOT force extra trades.
+            if tap is not None:
+                mom = float(proj.get("momentum_recent") or 0.0)
+                if side == "YES":
+                    continuation = (tap >= 0.55) or (mom > 0)
+                    countertrend = (tap <= 0.35 and mom < 0)
+                else:
+                    continuation = (tap <= 0.45) or (mom < 0)
+                    countertrend = (tap >= 0.65 and mom > 0)
+                setup_type = "countertrend_reversal" if countertrend else ("continuation" if continuation else "neutral")
+                debug["setup_type"] = setup_type
+                debug[f"setup_type_{side}"] = setup_type
             if tap is not None and remaining <= 240:
                 if side == "YES":
                     if tap < 0.40:
@@ -2190,6 +1919,26 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                                 continue
                             if paid > 0.75:
                                 local_req = max(local_req, req + 0.10)
+            # Mid/late-window quality gate (data-backed): first_minute is strong (77.8%);
+            # weaker buckets are early_mid/mid_window/late_mid, especially non-continuation setups.
+            h = horizon_bucket(remaining)
+            setup = debug.get("setup_type")
+            if h in ("early_mid", "mid_window", "late_mid"):
+                if setup in (None, "neutral", "unknown"):
+                    local_req = max(local_req, req + 0.12)  # non-continuation needs stronger proof
+                if h == "early_mid":
+                    local_req = max(local_req, req + 0.05)
+                elif h == "mid_window":
+                    local_req = max(local_req, req + 0.10)
+                    if remaining is not None and remaining < 120 and conf < (local_req + 0.05):
+                        debug[f"skip_{side}"] = f"mid-window <120s needs stronger confirmation (conf {conf:.2f}, rem {remaining}s)"
+                        continue
+                elif h == "late_mid":
+                    local_req = max(local_req, req + 0.18)
+                    if setup != "continuation":
+                        debug[f"skip_{side}"] = f"late-mid blocked: non-continuation setup ({setup})"
+                        continue
+
             # Whale-flow bias (public Binance spot/futures): factor into direction.
             if whale_bias == "DOWN" and side == "YES":
                 local_req = max(local_req, req + 0.08)
@@ -2207,17 +1956,25 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 effective_req = max(0.45, local_req - 0.15)
                 debug[f"value_mode_{side}"] = True
             if conf < effective_req:
-                debug[f"skip_{side}"] = (
+                reason = (
                     f"confidence {conf:.2f} < required {effective_req:.2f} "
                     f"for {horizon_bucket(remaining)} ({conf_reason})")
+                debug[f"skip_{side}"] = reason
+                _log_candidate(side, fair, paid, edge, "skipped", reason, {"effective_req": effective_req})
                 continue
             blocked, triggers = evaluate_triggers(debug, side=side, paid=paid, fair=fair)
             if triggers:
                 debug.setdefault("triggers", []).extend(triggers)
             if blocked:
-                debug[f"skip_{side}"] = "blocked by trigger: " + "; ".join(t["detail"] for t in triggers if t.get("level")=="block")
+                reason = "blocked by trigger: " + "; ".join(t["detail"] for t in triggers if t.get("level")=="block")
+                debug[f"skip_{side}"] = reason
+                _log_candidate(side, fair, paid, edge, "blocked", reason, {"triggers": triggers})
                 continue
-            if _add_a(side, fair, paid, forced=False):
+            accepted = _add_a(side, fair, paid)
+            _log_candidate(side, fair, paid, edge, "selected" if accepted else "skipped",
+                           "selected (pending main-loop hard cap/log append)" if accepted else (debug.get("skip_balance") or debug.get("skip_trades") or "not taken"),
+                           {"effective_req": effective_req, "value_mode": value_mode})
+            if accepted:
                 picked = True
 
         # No forced trades: only take A when confidence+edge gates pass.
@@ -2228,85 +1985,6 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                       "confidence_reason": conf_reason,
                       "horizon": horizon_bucket(remaining),
                       "regime": regime})
-    try:
-        sw = sweep_signals(debug, market, learned)
-        debug["sweep_signals_n"] = len(sw)
-        signals.extend(sw)
-    except Exception as e:
-        debug["sweep_error"] = str(e)
-    try:
-        has_a = any(x.get("strategy") == "A_projection" for x in signals)
-        if not has_a:
-            probe = learning_probe_signal(debug, market)
-            if probe:
-                signals.append(probe)
-    except Exception:
-        pass
-    # Forced mode: take best-confidence side once per window, but never stupid trades.
-    try:
-        if not signals and os.environ.get("FORCE_TRADE_EVERY_WINDOW", "0") == "1":
-            fair_up = debug.get("fair_up")
-            ask_yes = debug.get("ask_yes")
-            bid_yes = debug.get("bid_yes")
-            remaining = debug.get("remaining_s")
-            conf = debug.get("confidence")
-            req = debug.get("confidence_required")
-            # Avoid late end-of-window reversal gambles; let sweep handle true late locks.
-            if remaining is not None and float(remaining) <= 90:
-                debug["forced_trade_skip"] = "late_window_reversal_risk"
-                return signals, debug
-            if fair_up is not None and remaining is not None and (ask_yes is not None or bid_yes is not None):
-                candidates = []
-                if ask_yes is not None:
-                    candidates.append(("YES", float(fair_up), float(ask_yes)))
-                if bid_yes is not None:
-                    candidates.append(("NO", 1.0 - float(fair_up), 1.0 - float(bid_yes)))
-                # pick best side for consistency, but avoid obvious bad entries
-                # block near-zero-edge/weak entries that create dumb losses
-                # Price-tiered edge: higher prices need more edge for acceptable risk/reward
-                # p <= 0.50: min edge 0.02; 0.51-0.70: min edge 0.05; 0.71-0.95: min edge 0.10
-                def _min_edge(paid):
-                    if paid <= 0.50:
-                        return 0.02
-                    elif paid <= 0.70:
-                        return 0.05
-                    else:
-                        return 0.10
-                candidates = [c for c in candidates if c[1] >= 0.60 and (c[1] - c[2]) >= _min_edge(c[2]) and c[2] <= 0.95]
-                if candidates:
-                    side, true_prob, paid = max(candidates, key=lambda x: (x[1] - x[2], x[1]))
-                    theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
-                    spend_cap = MAX_STAKE_PER_WINDOW
-                    if available_usd is not None:
-                        spend_cap = min(spend_cap, max(0.0, float(available_usd) - 0.05))
-                    planned_stake = max(A_MIN_STAKE_USD, min(spend_cap, 5.00))
-                    if planned_stake >= 0.25:
-                        sized = size_for_fixed_stake(float(paid), theta, planned_stake)
-                        if sized:
-                            contracts, stake, net_profit_pc = sized
-                            signals.append({
-                                "strategy": "A_projection",
-                                "side": side,
-                                "paid_price": float(paid),
-                                "fair_prob": true_prob,
-                                "edge": round(true_prob - float(paid), 6),
-                                "contracts": contracts,
-                                "gross_stake": stake,
-                                "theta_gross": theta,
-                                "target_profit_usd": None,
-                                "net_profit_per_contract": round(net_profit_pc, 6),
-                                "planned_stake_usd": round(planned_stake, 2),
-                                "confidence": conf,
-                                "confidence_required": req,
-                                "horizon": horizon_bucket(remaining),
-                                "remaining_s": remaining,
-                                "market_risk": debug.get("market_risk"),
-                                "forced_learning_trade": True,
-                                "forced_best_confidence": True,
-                            })
-                            debug["forced_trade"] = {"side": side, "paid": paid, "fair_up": fair_up, "edge": round(true_prob - float(paid), 6)}
-    except Exception:
-        pass
     return signals, debug
 
 
@@ -2617,32 +2295,26 @@ def compute_execution_learning(orders):
     # Recommend execution params (bounded, conservative).
     rec_slip = 0.03
     rec_max_a = 0.08
-    rec_max_sweep = 0.10
     rec_retry = True
     if n >= 3 and expire_rate is not None:
         if expire_rate >= 0.60:
             rec_slip = 0.04
             rec_max_a = 0.10
-            rec_max_sweep = 0.12
         elif expire_rate <= 0.20:
             rec_slip = 0.02
             rec_max_a = 0.06
-            rec_max_sweep = 0.08
         # if we have margin data, learn from it
         if avg_missed_margin is not None:
             # push above missed margins (capped)
             rec_slip = max(rec_slip, min(0.06, avg_missed_margin + 0.01))
             rec_max_a = max(rec_max_a, min(0.15, avg_missed_margin + 0.03))
-            rec_max_sweep = max(rec_max_sweep, min(0.20, avg_missed_margin + 0.04))
         if avg_missed_margin is not None and avg_filled_margin is not None:
             if avg_missed_margin <= avg_filled_margin + 0.005:
                 rec_slip = min(0.06, rec_slip + 0.01)
                 rec_max_a = min(0.15, rec_max_a + 0.01)
-                rec_max_sweep = min(0.20, rec_max_sweep + 0.01)
     # hard bounds
     rec_slip = round(clamp(rec_slip, 0.01, 0.06), 4)
     rec_max_a = round(clamp(rec_max_a, 0.03, 0.15), 4)
-    rec_max_sweep = round(clamp(rec_max_sweep, 0.05, 0.20), 4)
 
     by_strategy = {}
     for a in attempts:
@@ -2671,7 +2343,6 @@ def compute_execution_learning(orders):
         "recommended": {
             "slippage": rec_slip,
             "max_slippage_a": rec_max_a,
-            "max_slippage_sweep": rec_max_sweep,
             "retry_unfilled": rec_retry,
         },
         "note": "Self-learning from real Polymarket order outcomes (accepted/filled/expired).",
@@ -2791,7 +2462,7 @@ def compute_learned(profiles, verdicts=None, resolutions=None, paper_trades=None
             lp["pnl"] += pnl
             lp["avg_paid"] += paid
             lp["avg_fair"] += float(t.get("fair_prob") or 0)
-            # strategy-specific key (for sweep/probe self-correction)
+            # strategy-specific key
             skey = f"{strat}:{h}:{side}"
             slp = loss_patterns.setdefault(skey, {"n": 0, "pnl": 0.0, "avg_paid": 0.0, "avg_fair": 0.0})
             slp["n"] += 1
@@ -2993,6 +2664,13 @@ def required_confidence(remaining_s, learned, regime=None):
     when a horizon is unproven or underperforming.
     """
     learned = learned or {}
+    if CONFIDENCE_REQ_OVERRIDE is not None:
+        try:
+            v = float(CONFIDENCE_REQ_OVERRIDE)
+            if 0.0 <= v <= 1.0:
+                return round(v, 4)
+        except ValueError:
+            pass
     profiles = int(learned.get("profiles_windows") or 0)
     r = 150 if remaining_s is None else int(remaining_s)
     if r >= 210:      # first minute: learn-first, trade only on exceptional proof
@@ -3303,7 +2981,13 @@ def kill_switch_reason():
     return {"triggered": False, "reason": None, "metrics": m, "auto_halt": os.environ.get("KILL_SWITCH_AUTO_HALT", "1") == "1"}
 
 def run_loop(max_windows=None):
+    global trades_this_window, trades_window_start
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    # Write PID file so external status checks (app_server) can detect the bot.
+    try:
+        (BASE / "logs" / "bot.pid").write_text(str(os.getpid()))
+    except Exception:
+        pass
     seen = {(t["strategy"], t["market_slug"])
             for t in _load_jsonl(LOG_DIR / "paper_trades.jsonl")}
     a_trades = {t["market_slug"]: t for t in _load_jsonl(LOG_DIR / "paper_trades.jsonl")
@@ -3328,7 +3012,7 @@ def run_loop(max_windows=None):
     whale_flow = None
     last_learn_refresh = time.time()
     live = os.environ.get("POLYMARKET_LIVE_TRADING") == "1"
-    mode = "LIVE (real orders enabled)" if live else "DRY paper (no live orders will be sent)"
+    mode = "LIVE (real orders enabled)" if live else "PAPER (same rules/sizing as live, orders not sent)"
     print(f"BTC 5m bot running {mode}. Ctrl-C to stop.")
     while True:
         if STOP_FILE.exists():
@@ -3430,24 +3114,35 @@ def run_loop(max_windows=None):
                          "bid": bid, "ask": ask,
                          "fair_up": debug.get("fair_up"),
                          "diff": debug.get("diff_vs_series_pre")})
+                # Hard cap: at most TRADES_PER_5MIN_WINDOW (1) trades per 5-min window.
+                traded_windows = {t.get("window_start")
+                                   for t in _load_jsonl(LOG_DIR / "paper_trades.jsonl")}
                 for sig in signals:
                     key = (sig["strategy"], market["slug"])
                     if key in seen:
                         continue
-                    # Avoid same-window double-down losses, but allow a last-minute
-                    # high-certainty sweep to take profit when it appears.
+                    # Avoid same-window double-down losses.
                     if any(k[1] == market["slug"] for k in seen):
-                        if sig.get("strategy") != "A_sweep_high_certainty":
-                            continue
-                        # Don't stack another same-side trade in the same window.
-                        prior = a_trades.get(market["slug"])
-                        if prior and (prior.get("side") or "").upper() == (sig.get("side") or "").upper():
-                            continue
+                        continue
                     seen.add(key)
+                    # Enforce exactly 1 trade per 5-minute window (hard cap).
+                    if start in traded_windows:
+                        continue
                     trade = {**sig, "market_slug": market["slug"],
                              "window_start": start,
-                             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}
+                             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                             "bid": bid, "ask": ask,
+                             "spread": round((ask-bid), 4) if (isinstance(bid,(int,float)) and isinstance(ask,(int,float))) else None,
+                             "fair_up": debug.get("fair_up"),
+                             "model_lean": ("UP" if (debug.get("fair_up") or 0.5) >= 0.55 else ("DOWN" if (debug.get("fair_up") or 0.5) <= 0.45 else "NEUTRAL")),
+                             "ptb": debug.get("priceToBeat"),
+                             "diff_at_entry": debug.get("diff"),
+                             "whale_bias": debug.get("whale_bias")}
                     _append_jsonl(LOG_DIR / "paper_trades.jsonl", trade)
+                    # Mark this window as traded so no further trade is taken in it.
+                    traded_windows.add(start)
+                    trades_this_window = 1
+                    trades_window_start = start
                     if sig["strategy"] == "A_projection":
                         a_trades[market["slug"]] = trade
                     order_result = send_order({"marketSlug": market["slug"], "side": sig["side"],
