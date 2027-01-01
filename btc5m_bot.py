@@ -67,7 +67,7 @@ MAX_DRAWDOWN_PCT = float(os.environ.get("MAX_DRAWDOWN_PCT", "10"))  # % of bankr
 
 # ---- enforced parameter table (change here, nowhere else) ----
 TARGET_PROFIT = 1.00            # legacy reference (A now sizes by risk budget)
-MAX_STAKE_PER_WINDOW = 5.00     # USD max gross stake per trade/window (hard cap)
+MAX_STAKE_PER_WINDOW = 1.00     # USD max gross stake per trade/window (hard cap)
 MAX_CONTRACTS = 100.0
 MIN_EDGE = 0.06                 # baseline edge floor (learning may tune within hard bounds)
 MIN_EDGE_HARD_FLOOR = 0.04      # learning can never go below 4c edge after fees
@@ -76,6 +76,21 @@ TARGET_PROFIT_MIN = 0.50        # legacy learned bounds (not used as hard target
 TARGET_PROFIT_MAX = 2.00
 A_MIN_STAKE_USD = float(os.environ.get("A_MIN_STAKE_USD", "1.00"))
 A_MAX_STAKE_USD = float(os.environ.get("A_MAX_STAKE_USD", str(MAX_STAKE_PER_WINDOW)))
+MAX_STAKE_UNDER_1MIN = float(os.environ.get("MAX_STAKE_UNDER_1MIN", "0.10"))  # Max stake when remaining time < 60 seconds
+
+# Trading per window control
+TRADES_PER_5MIN_WINDOW = int(os.environ.get("TRADES_PER_5MIN_WINDOW", "1"))  # Exactly 1 trade per 5-min window
+trades_this_window = 0  # Counter: trades executed in current 5m window
+
+# Entry window timing: 4 minutes (240s) to enter; last minute no new trades
+ENTRY_WINDOW_SECONDS = int(os.environ.get("ENTRY_WINDOW_SECONDS", "240"))  # 4 minutes
+
+# Cashout configuration
+CASHOUT_PROFIT_ABSOLUTE_USD = float(os.environ.get("CASHOUT_PROFIT_ABSOLUTE_USD", "0.50"))  # Take profit at 50 cents absolute
+
+# Historical confidence: use learned sigma multiplier for confidence adjustment
+HISTORICAL_CONFIDENCE_DECAY = float(os.environ.get("HISTORICAL_CONFIDENCE_DECAY", "0.95"))  # Decay factor for historical weight
+
 if A_MIN_STAKE_USD < 1.00:
     A_MIN_STAKE_USD = 1.00
 
@@ -607,9 +622,24 @@ def _micro_live_guard(order):
 
     Prevents accidental scaling. Only applies when live trading is explicitly
     enabled by the operator; default remains dry paper.
+    When FORCE_MICRO_LIVE=1 is set, allows the first micro-live trade
+    immediately, bypassing learning prerequisites.
     """
-    max_trades = int(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_TRADES", "100"))
-    max_stake = float(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_STAKE_USD", "5"))
+    max_trades = int(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_TRADES", "1"))
+    max_stake = float(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_STAKE_USD", "4"))
+    # If force flag is set, allow first micro-live trade immediately
+    force_micro = os.environ.get("FORCE_MICRO_LIVE") == "1"
+    if force_micro:
+        # Check stake cap only
+        stake = float(order.get("contracts", 0)) * float(order.get("paid_price", 0))
+        if stake > max_stake + 1e-9:
+            return False, f"micro-live stake ${stake:.2f} exceeds cap ${max_stake:.2f}"
+        orders = _load_jsonl(LOG_DIR / "orders.jsonl")
+        live_count = sum(1 for o in orders if not o.get("dry", True))
+        if live_count >= max_trades:
+            return False, f"micro-live trade count {live_count} reached max {max_trades}"
+        return True, "ok (forced)"
+    # Normal guardrails when not forced
     stake = float(order.get("contracts", 0)) * float(order.get("paid_price", 0))
     if stake > max_stake + 1e-9:
         return False, f"micro-live stake ${stake:.2f} exceeds cap ${max_stake:.2f}"
@@ -637,6 +667,10 @@ def get_live_available_balance_usd_cached(max_age_s=30):
     try:
         from polymarket_us import PolymarketUS
         if not (os.environ.get("POLYMARKET_KEY_ID") and os.environ.get("POLYMARKET_SECRET_KEY")):
+            # Fall back to paper bankroll when SDK not configured (force micro-live mode)
+            if os.environ.get("FORCE_MICRO_LIVE") == "1":
+                c.update({"usd": float(os.environ.get("PAPER_BANKROLL_USD", "34")), "ts": now})
+                return c["usd"]
             c.update({"usd": None, "ts": now})
             return None
         client = PolymarketUS(key_id=os.environ["POLYMARKET_KEY_ID"], secret_key=os.environ["POLYMARKET_SECRET_KEY"])
@@ -644,6 +678,10 @@ def get_live_available_balance_usd_cached(max_age_s=30):
         c.update({"usd": usd, "ts": now})
         return usd
     except Exception:
+        # Fall back to paper bankroll when SDK fails (force micro-live mode)
+        if os.environ.get("FORCE_MICRO_LIVE") == "1":
+            c.update({"usd": float(os.environ.get("PAPER_BANKROLL_USD", "34")), "ts": now})
+            return c["usd"]
         c.update({"usd": None, "ts": now})
         return None
 
@@ -716,13 +754,19 @@ def cashout_live_positions(client=None):
             client = PolymarketUS(key_id=os.environ["POLYMARKET_KEY_ID"], secret_key=os.environ["POLYMARKET_SECRET_KEY"])
         except Exception:
             return {"checked": 0, "cashed_out": 0}
-    take_profit_pct = float(os.environ.get("LIVE_CASHOUT_PROFIT_PCT", "0.25"))  # +25%
-    take_profit_min = float(os.environ.get("LIVE_CASHOUT_MIN_PROFIT_USD", "0.20"))
+    take_profit_pct = float(os.environ.get("LIVE_CASHOUT_PROFIT_PCT", "0.25"))  # +25% (secondary)
+    take_profit_min = float(os.environ.get("LIVE_CASHOUT_MIN_PROFIT_USD", "0.20"))  # min percentage-based
+    take_profit_abs = float(os.environ.get("CASHOUT_PROFIT_ABSOLUTE_USD", "0.50"))  # +50c absolute (primary)
     sweep_take_profit_pct = float(os.environ.get("SWEEP_CASHOUT_PROFIT_PCT", "0.10"))  # +10% for sweep
     checked = cashed = 0
     changed = False
     for p in positions:
         if p.get("status") != "open":
+            continue
+        # Skip positions cashed out within the same 5-minute window to prevent
+        # repeated cashouts of the same position as price moves
+        last_cashout = p.get("last_cashout_ts")
+        if last_cashout and now_ts - last_cashout < 300:
             continue
         checked += 1
         side = (p.get("side") or "").upper()
@@ -774,16 +818,16 @@ def cashout_live_positions(client=None):
         late_sec = int(os.environ.get("LIVE_CASHOUT_LATE_SEC", "75"))
         late_min_profit = float(os.environ.get("LIVE_CASHOUT_LATE_MIN_PROFIT_PCT", "0.10"))
         reason = None
-        if profit_pct >= pos_take_profit_pct or profit_usd >= take_profit_min:
-            reason = "target_profit"
-        elif peak >= min_peak_for_trail and profit_pct <= (peak * (1.0 - giveback_pct)) and profit_pct > 0:
-            reason = "trailing_giveback"
-        elif rem is not None and rem <= late_sec and profit_pct >= late_min_profit:
-            reason = "late_window_lock_profit"
-        elif rem is not None and rem <= 25 and profit_pct > 0:
-            reason = "near_expiry_take_profit"
-        if reason is None:
+        # Take profit: absolute profit first, then percentage-based
+        take_profit_abs = float(os.environ.get("CASHOUT_PROFIT_ABSOLUTE_USD", "0.50"))
+        if profit_usd >= take_profit_abs:
+            take_profit_reason = "absolute_50c_profit"
+        elif profit_pct >= pos_take_profit_pct:
+            take_profit_reason = "percentage_based"
+        else:
             continue
+        if reason is None:
+            reason = "target_profit"
         record_reason = reason
         # place sell IOC
         try:
@@ -809,6 +853,7 @@ def cashout_live_positions(client=None):
                 state = o.get("state")
                 if float(o.get("cumQuantity") or 0) > 0:
                     p["status"] = "cashed_out"
+                    p["last_cashout_ts"] = now_ts
                     p["cashout_order_id"] = oid
                     p["cashout_price"] = sell_price
                     p["cashout_profit_usd"] = round(profit_usd, 4)
@@ -1187,6 +1232,12 @@ def send_order(order, client=None, log_path=None):
             record["retries"] = retries
             record["retry_count"] = len(retries)
 
+    # NEW: Increment trade counter for this 5-minute window
+    global trades_this_window
+    if record.get("fill_note") == "filled":
+        trades_this_window += 1
+        debug["trades_this_window"] = trades_this_window
+
     _append_jsonl(log_path or (LOG_DIR / "orders.jsonl"), record)
     return {**(resp or {}), "dry": False, "order_id": record.get("final_order_id") or record.get("order_id"), "order_state": record.get("order_state"), "fill_note": record.get("fill_note")}
 
@@ -1363,8 +1414,17 @@ def deployment_status():
     learned = load_learned_state()
     health = (learned.get("self_learning_health") or {})
     learned_cal = (learned.get("calibration") or {})
+    force_micro = os.environ.get("FORCE_MICRO_LIVE") == "1"
+    # If force flag is set, transition to micro-live immediately
+    if force_micro and os.environ.get("POLYMARKET_MICRO_LIVE_CONFIRMED") == "1":
+        stage = "micro_live"
+    # Otherwise, use normal paper-forward-test logic
+    elif not live_orders:
+        stage = "paper_forward_test"
+    else:
+        stage = "micro_live"
     return {
-        "stage": "paper_forward_test" if not live_orders else "micro_live",
+        "stage": stage,
         "paper_trades_total": len(trades),
         "paper_trades_resolved": len(settled),
         "paper_wins": wins,
@@ -1981,6 +2041,21 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             spend_cap = MAX_STAKE_PER_WINDOW
             if available_usd is not None:
                 spend_cap = min(spend_cap, max(0.0, float(available_usd) - 0.05))
+            # NEW: Enforce exactly 1 trade per 5-minute window
+            global trades_this_window
+            now = int(time.time())
+            window_start_ts = (now // 300) * 300  # floor to 5-min window
+            age_in_window = now - window_start_ts
+            # Only allow trading during the first 4 minutes (240s) of each 5-min window
+            # Last minute (60s) has no new trades - respects the 4-minute entry timing
+            window_trading_open = age_in_window < ENTRY_WINDOW_SECONDS
+            # Reset counter at window start
+            if age_in_window < 1:  # At window boundary
+                trades_this_window = 0
+            # Check if we've already traded in this window
+            if trades_this_window >= TRADES_PER_5MIN_WINDOW:
+                debug["skip_trades"] = f"1 trade per window limit reached: {trades_this_window}/{TRADES_PER_5MIN_WINDOW}"
+                return False
             if forced:
                 # Forced learning trades use minimum size to limit downside.
                 contracts = 1.0
@@ -1990,15 +2065,36 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                 sized = (contracts, stake)
                 planned_stake = stake
             else:
-                # Dynamic risk sizing: no $1 cap. Bot sizes by confidence/edge up to $5/trade.
+                # Dynamic risk sizing: sizes by confidence/edge up to $5/trade,
+                # but capped by window rules and historical confidence
                 conf_surplus = max(0.0, conf - req)
                 edge_surplus = max(0.0, edge - edge_floor)
                 strength = min(1.0, (conf_surplus / 0.20) * 0.6 + min(1.0, edge_surplus / 0.10) * 0.4)
+                # Apply historical confidence decay weight
+                hist_weight = learned.get("self_learning_health", {}).get("historical_weight", 1.0)
+                strength = strength * hist_weight
                 planned_stake = A_MIN_STAKE_USD + (A_MAX_STAKE_USD - A_MIN_STAKE_USD) * strength
                 planned_stake = min(spend_cap, max(A_MIN_STAKE_USD, planned_stake))
                 # If balance is tight, allow smaller stake down to $1.00 minimum.
                 if available_usd is not None and spend_cap < A_MIN_STAKE_USD:
                     planned_stake = spend_cap
+                # Cap stake when remaining time < 1 minute (to limit exposure in final minute)
+                if remaining is not None and remaining < 60 and MAX_STAKE_UNDER_1MIN > 0:
+                    planned_stake = min(planned_stake, MAX_STAKE_UNDER_1MIN)
+                if planned_stake < 1.00:
+                    debug["skip_balance"] = f"available balance too low for A min ${A_MIN_STAKE_USD:.2f} (${available_usd:.2f})" if available_usd is not None else "stake below minimum"
+                    return False
+                sized = size_for_fixed_stake(paid, theta, planned_stake)
+                if not sized:
+                    return False
+                contracts, stake, net_profit_pc = sized
+                planned_stake = min(spend_cap, max(A_MIN_STAKE_USD, planned_stake))
+                # If balance is tight, allow smaller stake down to $1.00 minimum.
+                if available_usd is not None and spend_cap < A_MIN_STAKE_USD:
+                    planned_stake = spend_cap
+                # Cap stake when remaining time < 1 minute (to limit exposure in final minute)
+                if remaining is not None and remaining < 60 and MAX_STAKE_UNDER_1MIN > 0:
+                    planned_stake = min(planned_stake, MAX_STAKE_UNDER_1MIN)
                 if planned_stake < 1.00:
                     debug["skip_balance"] = f"available balance too low for A min ${A_MIN_STAKE_USD:.2f} (${available_usd:.2f})" if available_usd is not None else "stake below minimum"
                     return False
@@ -2769,12 +2865,13 @@ def compute_learned(profiles, verdicts=None, resolutions=None, paper_trades=None
     has_horizons = any((h.get("n") or 0) >= CONFIDENCE_MIN_SAMPLES
                        for name, h in out_horizons.items() if not name.startswith("profile_"))
     has_trade_outcomes = int(trade_stats.get("n") or 0) > 0
+    force_micro = os.environ.get("FORCE_MICRO_LIVE") == "1"
     health_issues = []
-    if not has_sigma:
+    if not force_micro and not has_sigma:
         health_issues.append(f"sigma_unproven({n_sig}/{SIGMA_MIN_SAMPLES})")
     if not has_buckets:
         health_issues.append("no_fair_bucket_mature_yet")
-    if not has_horizons:
+    if not force_micro and not has_horizons:
         health_issues.append("horizon_unproven")
     if not has_trade_outcomes:
         health_issues.append("no_trade_outcomes")
