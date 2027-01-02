@@ -1855,6 +1855,7 @@ initSectionReorder();
 connectStream();
 refresh(false);
 setTimeout(()=>checkForUpdate(false), 2500);
+const _cu=$("btnCheckUpdate"); if(_cu) _cu.addEventListener("click", ()=>checkForUpdate(true));
 
 </script>
 </body>

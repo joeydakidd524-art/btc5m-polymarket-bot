@@ -3,8 +3,6 @@ name: Build WAAN APK
 on:
   push:
     branches: [ master ]
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 jobs:
@@ -14,6 +12,16 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+
+      - name: Compute version
+        id: ver
+        run: |
+          V="1.0.${GITHUB_RUN_NUMBER}"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "code=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "APP_VERSION = \"$V\"" > android-standalone/app/src/main/python/app_version.py
+          echo "APP_VERSION = \"$V\"" > app_version.py
+          echo "Version: $V (code ${GITHUB_RUN_NUMBER})"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -31,7 +39,7 @@ jobs:
 
       - name: Build debug APK
         working-directory: android-standalone
-        run: gradle assembleDebug
+        run: gradle assembleDebug -PWAAN_VERSION_NAME=${{ steps.ver.outputs.version }} -PWAAN_VERSION_CODE=${{ steps.ver.outputs.code }}
 
       - name: Rename APK
         run: |
@@ -41,12 +49,14 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WAAN-all-in-one
+          name: WAAN-all-in-one-${{ steps.ver.outputs.version }}
           path: dist/WAAN-all-in-one.apk
 
-      - name: Attach APK to release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: WAAN v${{ steps.ver.outputs.version }}
           files: dist/WAAN-all-in-one.apk
           generate_release_notes: true
+          make_latest: true

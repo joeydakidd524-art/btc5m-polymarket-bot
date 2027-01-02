@@ -57,7 +57,11 @@ except Exception:
     pass
 
 PORT = int(os.environ.get("PORT", os.environ.get("BOT_APP_PORT", "8765")))
-APP_VERSION = os.environ.get("WAAN_APP_VERSION", "1.0.5")
+try:
+    from app_version import APP_VERSION as _FILE_VERSION
+except Exception:
+    _FILE_VERSION = "1.0.5"
+APP_VERSION = os.environ.get("WAAN_APP_VERSION", _FILE_VERSION)
 GITHUB_REPO = os.environ.get("WAAN_UPDATE_REPO", "joeydakidd524-art/btc5m-polymarket-bot")
 UPDATE_ASSET_NAME = os.environ.get("WAAN_UPDATE_ASSET", "WAAN-all-in-one.apk")
 
