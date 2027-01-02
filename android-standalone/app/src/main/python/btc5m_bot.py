@@ -769,35 +769,29 @@ def yes_price_for(intent_side, paid_price):
 # ---- order funnel: the ONLY path that can submit (dry unless operator opts in) ----
 
 def _micro_live_guard(order):
-    """Operator-only micro-live deployment guardrails (Week 9+).
+    """Operator-only live deployment guardrails.
 
-    Prevents accidental scaling. Only applies when live trading is explicitly
-    enabled by the operator; default remains dry paper.
-    When FORCE_MICRO_LIVE=1 is set, allows the first micro-live trade
-    immediately, bypassing learning prerequisites.
+    Matches paper safety rules: max $1 stake and max 1 trade per 5-min window.
+    Only applies when live trading is explicitly enabled by the operator.
     """
     max_trades = int(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_TRADES", "1"))
-    max_stake = float(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_STAKE_USD", "4"))
-    # If force flag is set, allow first micro-live trade immediately
+    max_stake = min(float(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_STAKE_USD", "1")), float(MAX_STAKE_PER_WINDOW))
+    window_start = order.get("window_start")
     force_micro = os.environ.get("FORCE_MICRO_LIVE") == "1"
-    if force_micro:
-        # Check stake cap only
-        stake = float(order.get("contracts", 0)) * float(order.get("paid_price", 0))
-        if stake > max_stake + 1e-9:
-            return False, f"micro-live stake ${stake:.2f} exceeds cap ${max_stake:.2f}"
-        orders = _load_jsonl(LOG_DIR / "orders.jsonl")
-        live_count = sum(1 for o in orders if not o.get("dry", True))
-        if live_count >= max_trades:
-            return False, f"micro-live trade count {live_count} reached max {max_trades}"
-        return True, "ok (forced)"
-    # Normal guardrails when not forced
     stake = float(order.get("contracts", 0)) * float(order.get("paid_price", 0))
     if stake > max_stake + 1e-9:
-        return False, f"micro-live stake ${stake:.2f} exceeds cap ${max_stake:.2f}"
+        return False, f"live stake ${stake:.2f} exceeds cap ${max_stake:.2f}"
     orders = _load_jsonl(LOG_DIR / "orders.jsonl")
-    live_count = sum(1 for o in orders if not o.get("dry", True))
-    if live_count >= max_trades:
-        return False, f"micro-live trade count {live_count} reached max {max_trades}"
+    if window_start is not None:
+        live_count = sum(1 for o in orders if not o.get("dry", True) and str(o.get("window_start")) == str(window_start))
+        if live_count >= max_trades:
+            return False, f"live trade count {live_count} reached max {max_trades} for this window"
+    else:
+        live_count = sum(1 for o in orders if not o.get("dry", True))
+        if live_count >= max_trades:
+            return False, f"live trade count {live_count} reached max {max_trades}"
+    if force_micro:
+        return True, "ok (forced)"
     if os.environ.get("POLYMARKET_MICRO_LIVE_CONFIRMED") != "1":
         return False, "set POLYMARKET_MICRO_LIVE_CONFIRMED=1 for micro-live deployment"
     return True, "ok"
@@ -1736,8 +1730,8 @@ def deployment_status():
         "micro_live_guards": {
             "POLYMARKET_LIVE_TRADING": os.environ.get("POLYMARKET_LIVE_TRADING") == "1",
             "POLYMARKET_MICRO_LIVE_CONFIRMED": os.environ.get("POLYMARKET_MICRO_LIVE_CONFIRMED") == "1",
-            "max_trades": int(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_TRADES", "100")),
-            "max_stake_usd": float(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_STAKE_USD", "5")),
+            "max_trades": int(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_TRADES", "1")),
+            "max_stake_usd": float(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_STAKE_USD", "1")),
         },
         "ready_for_micro_live": (len(settled) >= 100 and pnl > 0 and len(lat_ok) >= 20),
         "notes": [
@@ -3739,7 +3733,7 @@ def live_readiness_report():
     has_key = bool(os.environ.get("POLYMARKET_KEY_ID"))
     has_secret = bool(os.environ.get("POLYMARKET_SECRET_KEY"))
     micro_trades = int(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_TRADES", "1"))
-    micro_stake = float(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_STAKE_USD", "4"))
+    micro_stake = float(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_STAKE_USD", "1"))
     kill = kill_switch_reason()
     integ = integrity_report()
     ex = execution_audit_report()
