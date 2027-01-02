@@ -53,6 +53,12 @@ jobs:
         working-directory: android-standalone
         run: gradle assembleDebug -PWAAN_VERSION_NAME=${{ steps.ver.outputs.version }} -PWAAN_VERSION_CODE=${{ steps.ver.outputs.code }}
 
+      - name: Verify APK signature
+        run: |
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | head -1)
+          "$APKSIGNER" verify --print-certs android-standalone/app/build/outputs/apk/debug/app-debug.apk | tee /tmp/apkcert.txt
+          grep -q "559efe5fc36ce11e47ea0be2e8449b3349d39fdb344b2dcd7f91557805674781" /tmp/apkcert.txt
+
       - name: Rename APK
         run: |
           mkdir -p dist
