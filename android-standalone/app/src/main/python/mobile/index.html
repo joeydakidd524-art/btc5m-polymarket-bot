@@ -68,7 +68,7 @@
   .bar{height:6px;background:rgba(255,255,255,.10);border-radius:999px;overflow:hidden;margin:12px 0 6px}
   .bar>i{display:block;height:100%;background:var(--blue);width:0%;transition:width .6s linear;border-radius:999px}
   .winrow{display:flex;justify-content:space-between;color:var(--mut);font-size:12px;margin-bottom:14px}
-  .verdict{border-radius:12px;padding:14px;margin-bottom:12px;border:1px solid var(--line);background:rgba(0,0,0,0.14);backdrop-filter:blur(2px);-webkit-backdrop-filter:blur(2px)}
+  .verdict{border-radius:12px;padding:14px;margin-bottom:12px;border:1px solid var(--line);background:rgba(0,0,0,0.14)}
   .verdict.buyup{background:rgba(39,194,110,.08);border-color:rgba(39,194,110,.35)}
   .verdict.buydn{background:rgba(242,91,91,.08);border-color:rgba(242,91,91,.35)}
   .verdict.wait{color:var(--mut)}
@@ -805,7 +805,7 @@ function render(d){
   // Verdict history (every window)
   const vd = d.verdicts || {}, vlist = $("verdictList");
   if (vd.recent && vd.recent.length){
-    vlist.innerHTML = vd.recent.map(v => {
+    const _vhtml = vd.recent.map(v => {
       const isTrade = v.action !== "NO_TRADE";
       const tagCls = v.outcome === "won" ? "win" : v.outcome === "lost" ? "loss"
         : v.outcome === "pending" ? "pend" : "skip";
@@ -819,8 +819,10 @@ function render(d){
         <span class="mid">${fmtTsET(v.ts)} ET · ${mid}</span>
         <span class="r">${right}</span></div>`;
     }).join("");
+    if (vlist._last !== _vhtml) { vlist.innerHTML = _vhtml; vlist._last = _vhtml; }
   } else {
-    vlist.innerHTML = `<p class="note">No verdicts yet — the bot records a verdict when it trades or when a window closes. Trade signals so far: ${vd.trade_signals||0} (win rate on resolved: ${vd.trade_win_rate!=null ? (vd.trade_win_rate*100).toFixed(0)+"%" : "—"}).</p>`;
+    const _vempty = `<p class="note">No verdicts yet — the bot records a verdict when it trades or when a window closes. Trade signals so far: ${vd.trade_signals||0} (win rate on resolved: ${vd.trade_win_rate!=null ? (vd.trade_win_rate*100).toFixed(0)+"%" : "—"}).</p>`;
+    if (vlist._last !== _vempty) { vlist.innerHTML = _vempty; vlist._last = _vempty; }
   }
 
   const per = paper.per_strategy || {};
@@ -861,12 +863,13 @@ function render(d){
     ? `Exact-chart calibration over ${cal.windows} resolved windows: avg settlement-diff error ${fmt$(cal.mae_diff_usd)} · priceToBeat error ${fmt$(cal.mae_ptb_usd)} (candle series vs Polymarket published stamps).`
     : "Chart calibration builds as windows resolve (candle series vs Polymarket published stamps).";
 
-  $("tradeList").innerHTML = (paper.recent||[]).map(t => {
+  const _thtml = (paper.recent||[]).map(t => {
     const win = t.outcome === "won", pnl = t.pnl_net_of_rebate;
     return `<div class="trade"><span class="tag ${win?"win":"loss"}">${win?"WIN":"LOSS"}</span>
       <span><b>${t.side}</b> @ ${fmt2(t.paid_price)} · ${fmt2(t.contracts)} contracts</span>
       <span class="r ${pnl>=0?"up":"down"}"><b>${pnl>=0?"+":"−"}${fmt$(Math.abs(pnl)).slice(1)}</b><span class="s mut" style="display:block;font-size:11px">${(t.strategy||"").replace(/_/g," ")} · at risk ${fmt$(t.contracts*t.paid_price)}</span></span></div>`;
   }).join("");
+  const _tl=$("tradeList"); if (_tl._last !== _thtml) { _tl.innerHTML = _thtml; _tl._last = _thtml; }
 
   renderLearning(d);
   renderDataCoverage(d);
@@ -1488,6 +1491,16 @@ async function doUpdateDownload(){
   }
 }
 
+let lastReportFetch = 0;
+async function maybeFetchReport(force){
+  const now = Date.now();
+  if (!force && lastReport && (now - lastReportFetch) < 60000) return;
+  try {
+    const rr = await fetch(getApiBase() + "/api/report", {cache:"no-store"});
+    if (rr.ok) { lastReport = await rr.json(); lastReportFetch = now; }
+  } catch(_e) {}
+}
+
 function refresh(force=false){
   lastRefreshAt = Date.now();
   if (inflight){
@@ -1504,16 +1517,9 @@ function refresh(force=false){
       appConnected = true;
       lastGoodFetchAt = Date.now();
       lastData = d;
-      // fetch report for monitor/loss context (best-effort)
-      try {
-        const rr = await fetch(getApiBase() + "/api/report", {cache:"no-store"});
-        if (rr.ok) lastReport = await rr.json();
-      } catch(_e) {}
+      await maybeFetchReport(force);
       if (d && (!d.server_time || d.server_time >= lastServerTime - 2)) render(d);
-      renderAutofix(d);
-      renderMonitor(d, lastReport);
-      renderLearnDash(lastReport);
-        })
+    })
     .catch(e => {
       appConnected = false;
       renderMonitor(null, lastReport);
@@ -1578,7 +1584,7 @@ if (location.protocol.startsWith("http") && "serviceWorker" in navigator)
 window.addEventListener("resize", ()=>{ if (lastLive) drawChart(lastLive); });
 
 // Independent, non-dying loops: smooth local clock + fallback poll watchdog.
-setInterval(tickClock, 250);
+setInterval(tickClock, 1000);
 let lastRolloverFetch = 0;
 setInterval(()=>{
   if (document.hidden) return;
@@ -1587,7 +1593,7 @@ setInterval(()=>{
   // Around window rollover, force fast refresh so the next 5m chart appears immediately.
   const rollover = clockEnd ? (nowServer() >= clockEnd - 1) : false;
   const freshWindow = rem >= 210; // just after rollover: catch settlement/calibration quickly
-  const interval = rollover ? 1000 : (!streamConnected ? (rem <= 150 || freshWindow ? 1500 : 2500) : (freshWindow || rem <= 150 ? 2000 : 4000));
+  const interval = rollover ? 1000 : (!streamConnected ? (rem <= 150 || freshWindow ? 1500 : 2500) : (freshWindow || rem <= 150 ? 3000 : 10000));
   if (rollover && now - lastRolloverFetch > 1200){
     lastRolloverFetch = now;
     lastPollAt = now;
