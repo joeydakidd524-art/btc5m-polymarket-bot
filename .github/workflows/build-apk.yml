@@ -29,6 +29,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Restore signing keystore
+        env:
+          ANDROID_DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          mkdir -p ~/.android
+          echo "$ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
