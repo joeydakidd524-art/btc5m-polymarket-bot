@@ -21,28 +21,34 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
-BASE = Path(__file__).resolve().parent
-MOBILE = BASE / "mobile"
-LOGS = BASE / "logs"
+CODE_DIR = Path(__file__).resolve().parent
+# Android APK: WAAN_APP_DIR points at the writable data dir (.env + logs).
+DATA_DIR = Path(os.environ.get("WAAN_APP_DIR") or CODE_DIR)
+BASE = DATA_DIR
+MOBILE = CODE_DIR / "mobile"
+LOGS = DATA_DIR / "logs"
 PID_FILE = LOGS / "bot.pid"
 BOT_OUT = LOGS / "bot.out"
-sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(CODE_DIR))
 from env_file import load_env_file
-load_env_file(BASE / ".env")
+load_env_file(DATA_DIR / ".env")
 import btc5m_bot as bot  # noqa: E402
 
 APP_CONTROL_TOKEN = os.environ.get("APP_CONTROL_TOKEN", "").strip()
 
-# Seed committed research/log data into writable logs/ on fresh deploys (Render).
-SEED = BASE / "seed"
+# Seed committed research/log data into writable logs/ on fresh deploys (Render/APK).
+SEED_CANDIDATES = [CODE_DIR / "seed", CODE_DIR / "seed_data" / "logs", CODE_DIR / "seed_data"]
 try:
     LOGS.mkdir(parents=True, exist_ok=True)
-    if SEED.exists():
-        for name in ("paper_trades.jsonl","verdicts.jsonl","window_profiles.jsonl","calibration.jsonl","resolutions.jsonl","learned.json"):
+    for SEED in SEED_CANDIDATES:
+        if not SEED.exists():
+            continue
+        for name in ("paper_trades.jsonl","verdicts.jsonl","window_profiles.jsonl","calibration.jsonl","resolutions.jsonl","learned.json","orders.jsonl"):
             dst = LOGS / name
             src = SEED / name
             if src.exists() and (not dst.exists() or dst.stat().st_size == 0):
@@ -53,15 +59,28 @@ except Exception:
 PORT = int(os.environ.get("PORT", os.environ.get("BOT_APP_PORT", "8765")))
 HOST = os.environ.get("BOT_APP_HOST", "127.0.0.1")  # localhost-only by default for personal use
 # Set BOT_APP_HOST=0.0.0.0 explicitly only if you intentionally need LAN/cloud access.
-CACHE_SECONDS = 2        # max staleness of a cached status snapshot
-BACKGROUND_REFRESH_SECONDS = 2
-STREAM_SECONDS = 2       # SSE push cadence (background loop refreshes at same rate)
+CACHE_SECONDS = 5        # max staleness of a cached status snapshot (fresher chart)
+BACKGROUND_REFRESH_SECONDS = 45  # perf: reduce CPU/heat; rollover wake still happens
+STREAM_SECONDS = 30       # SSE push cadence (background loop refreshes at same rate)
+IDLE_REFRESH_SECONDS = 180  # when no UI client has polled recently, refresh rarely (perf)
 GATEWAY_TIMEOUT = 6      # bound app requests so a slow gateway never freezes the UI
 
 _cache = {"ts": 0.0, "data": None, "window": None}
 _lock = threading.Lock()
 _refreshing = threading.Lock()  # single-flight guard: at most one refresh
 _refresh_stop = threading.Event()
+_last_client_ts = 0.0
+_last_client_lock = threading.Lock()
+
+def _mark_client_seen():
+    global _last_client_ts
+    with _last_client_lock:
+        _last_client_ts = time.time()
+
+def _ui_recently_active(max_age=90):
+    with _last_client_lock:
+        ts = _last_client_ts
+    return ts > 0 and (time.time() - ts) <= max_age
 
 
 def pid_alive(pid):
@@ -105,6 +124,13 @@ def _kill_switch_cached(ttl=5.0):
     return ks
 
 
+def _heartbeat_fresh(max_age_s=45):
+    try:
+        hb = LOGS / "bot.heartbeat"
+        return hb.exists() and (time.time() - hb.stat().st_mtime) <= max_age_s
+    except OSError:
+        return False
+
 def bot_state():
     pid = None
     if PID_FILE.exists():
@@ -112,9 +138,17 @@ def bot_state():
             pid = int(PID_FILE.read_text().strip())
         except (ValueError, OSError):
             pid = None
-    running = bool(pid and pid_alive(pid))
+    proc_running = bool(pid and pid_alive(pid))
+    # Android standalone runs the bot as an in-process thread: PID/cmdline checks
+    # do not match, so trust the in-process flag and the loop heartbeat.
+    inproc = bool(getattr(bot, "IN_PROCESS_RUNNING", False))
+    hb = _heartbeat_fresh()
+    running = proc_running or inproc or hb
     ks = _kill_switch_cached()
-    return {"running": running, "pid": pid if running else None,
+    return {"running": running,
+            "pid": (pid if proc_running else (os.getpid() if (inproc or hb) else None)),
+            "in_process": bool(inproc or hb) and not proc_running,
+            "heartbeat_fresh": hb,
             "stopped_by_kill_switch": bot.STOP_FILE.exists(),
             "kill_switch": ks}
 
@@ -127,9 +161,9 @@ def start_bot():
     LOGS.mkdir(parents=True, exist_ok=True)
     out = open(BOT_OUT, "ab")
     proc = subprocess.Popen(
-        [sys.executable, "-u", str(BASE / "btc5m_bot.py")],
+        [sys.executable, "-u", str(CODE_DIR / "btc5m_bot.py")],
         stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
-        cwd=str(BASE))
+        cwd=str(DATA_DIR), env={**os.environ, "WAAN_APP_DIR": str(DATA_DIR)})
     PID_FILE.write_text(str(proc.pid))
     return {"running": True, "pid": proc.pid, "started": True}
 
@@ -169,9 +203,20 @@ def paper_summary():
         s["stake"] += t["contracts"] * t["paid_price"]
     for s in per.values():
         s["win_rate"] = round(s["wins"] / s["trades"], 4) if s["trades"] else 0.0
+    # forced vs normal (end-of-window fallback) breakdown
+    by_type = {}
+    for label, rows in [("forced_best_window", [t for t in settled if t.get("forced_best_window_trade")]),
+                        ("normal", [t for t in settled if not t.get("forced_best_window_trade")])]:
+        if not rows:
+            by_type[label] = {"trades": 0, "wins": 0, "win_rate": 0.0, "pnl_net": 0.0}
+            continue
+        wins = sum(1 for t in rows if t["outcome"] == "won")
+        by_type[label] = {"trades": len(rows), "wins": wins,
+                          "win_rate": round(wins/len(rows), 4),
+                          "pnl_net": round(sum(t["pnl_net_of_rebate"] for t in rows), 4)}
     recent = sorted(settled, key=lambda t: t.get("ts", ""), reverse=True)[:10]
     return {"total_logged": len(trades), "resolved": len(settled),
-            "per_strategy": per, "recent": recent}
+            "per_strategy": per, "by_type": by_type, "recent": recent}
 
 
 def verdict_summary():
@@ -287,7 +332,26 @@ def learning_summary():
             "stake": round(stake, 4),
         }
 
-    rolling = {"last_20": stats(settled[-20:]), "last_50": stats(settled[-50:]), "all": stats(settled)}
+    # Time-based recency: trades entered within the last 60 minutes are more
+    # intuitive for a 5-minute-window bot than overlapping last-20/last-50 counts.
+    def _trade_epoch(t):
+        ts = t.get("ts")
+        if not ts:
+            return None
+        try:
+            return datetime.strptime(str(ts)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+        except Exception:
+            return None
+
+    cutoff_60m = time.time() - 3600
+    recent_60m = [t for t in settled if (_trade_epoch(t) or 0) >= cutoff_60m]
+
+    rolling = {
+        "last_60m": stats(recent_60m),
+        "last_20": stats(settled[-20:]),
+        "last_50": stats(settled[-50:]),
+        "all": stats(settled),
+    }
 
     # Bucketed learning
     buckets = {}
@@ -583,6 +647,44 @@ def whale_watch(force=False):
         return dict(_WHALE_EMPTY)
 
 
+def _display_series(candles, start):
+    """Responsive, absolute-aligned 1s price series for the chart.
+
+    The gateway 1S candle `close` is a trailing ~60-tick BRTI mean, which lags
+    spot by roughly 30s in trends. The bot reconstructs the underlying 1s ticks
+    (see btc5m_bot.reconstruct_ticks); those carry one unknown constant offset
+    from the 60s initialisation. Recover that offset by matching the trailing
+    60-tick mean to the published candle close, then subtract it — giving a
+    line that is both responsive and on the correct absolute scale vs
+    priceToBeat. Falls back to raw candle closes if reconstruction is unsure.
+    """
+    raw = sorted(
+        (int(c["timestamp"]), float(c["close"]))
+        for c in (candles or []) if c.get("timestamp")
+    )
+    raw_win = [{"t": t, "c": v} for t, v in raw if t >= start]
+    if not candles:
+        return raw_win
+    try:
+        ticks = bot.reconstruct_ticks(candles)
+        closes = {int(c["timestamp"]): float(c["close"])
+                  for c in candles if c.get("timestamp")}
+        if not ticks or not closes:
+            raise ValueError("empty recon")
+        last_t = max(closes)
+        window = [ticks[t] for t in range(last_t - 59, last_t + 1) if t in ticks]
+        if len(window) < 30:
+            raise ValueError("short recon window")
+        offset = sum(window) / len(window) - closes[last_t]
+        if abs(offset) > 100:  # implausible calibration -> do not risk a shifted line
+            raise ValueError("offset out of range")
+        out = [{"t": t, "c": round(v - offset, 2)}
+               for t, v in sorted(ticks.items()) if t >= start]
+        return out if len(out) >= 5 else raw_win
+    except Exception:
+        return raw_win
+
+
 def live_snapshot():
     start = bot.window_start()
     now = int(time.time())
@@ -606,13 +708,9 @@ def live_snapshot():
     tc = threading.Thread(target=_c, daemon=True)
     tm.start(); tc.start(); tm.join(timeout=GATEWAY_TIMEOUT + 1); tc.join(timeout=GATEWAY_TIMEOUT + 1)
 
-    ticks = bot.reconstruct_ticks(candles)
-    if ticks:
-        series = [{"t": t, "c": round(v, 2)} for t, v in sorted(ticks.items())
-                  if t >= start]
-    else:
-        series = [{"t": int(c["timestamp"]), "c": float(c["close"])}
-                  for c in candles if int(c["timestamp"]) >= start]
+    # Responsive de-smoothed BRTI tick series (calibrated to absolute level);
+    # falls back to raw candle closes. Same underlying data the bot projects on.
+    series = _display_series(candles, start)
 
     if not market:
         # Still provide chart/series during early rollover while market appears.
@@ -630,6 +728,7 @@ def live_snapshot():
         bid, ask = None, None
     signals, debug = bot.evaluate_window(start, market, bid, ask, candles, now,
                                          learned=bot.load_learned_state())
+    last_c = series[-1]["c"] if series else debug.get("current_brti")
     return {
         "window_start": start, "window_end": start + 300, "now": now,
         "remaining_s": start + 300 - now,
@@ -637,7 +736,7 @@ def live_snapshot():
         "event_slug": apt.get("slug"),
         "bid_yes": bid, "ask_yes": ask,
         "price_to_beat": debug.get("priceToBeat"),
-        "current_brti": debug.get("current_brti"),
+        "current_brti": last_c,
         "projected_settlement": debug.get("projected_settlement"),
         "projected_settlement_corrected": debug.get("projected_settlement_corrected"),
         "chart": apt.get("chart"),
@@ -727,6 +826,14 @@ def _compute_snapshot():
         "inflow_note": "Exchange inflow signaling (large deposits to exchanges) can front-run sell pressure; no free real-time Whale Alert feed connected.",
     }
     data["deployment"] = bot.deployment_status()
+    try:
+        data["autofix"] = bot.compute_autofix_suggestion()
+    except Exception as e:
+        data["autofix"] = {"enabled": False, "error": str(e)}
+    try:
+        data["integrity"] = bot.integrity_report()
+    except Exception as e:
+        data["integrity"] = {"ok": False, "errors": [f"integrity error: {type(e).__name__}"], "warnings": []}
     cur = data.get("live") or {}
     slug = cur.get("market_slug")
     recent = data["verdicts"]["recent"]
@@ -751,7 +858,7 @@ def status_snapshot(force=False):
     # Never serve a previous 5m window, and retry gateway errors quickly.
     if not force and _cache_matches_window(cached, cached_win, win):
         err = ((cached.get("live") or {}).get("error"))
-        ttl = 0.5 if err else CACHE_SECONDS
+        ttl = 2.0 if err else CACHE_SECONDS  # perf: avoid tight retry loop on gateway errors
         if now - ts < ttl:
             return cached
 
@@ -780,7 +887,7 @@ def status_snapshot(force=False):
         win_now = bot.window_start(now2)
         if not force and _cache_matches_window(cached2, win2, win_now):
             err = ((cached2.get("live") or {}).get("error"))
-            ttl = 0.5 if err else CACHE_SECONDS
+            ttl = 2.0 if err else CACHE_SECONDS  # perf: avoid tight retry loop on gateway errors
             if now2 - ts2 < ttl:
                 return cached2
         data = _compute_snapshot()
@@ -791,17 +898,22 @@ def status_snapshot(force=False):
 
 
 def background_refresh(stop_event=None):
-    """Keep the live snapshot warm even when no app is polling (or all apps
-    are frozen in the background). Wake immediately on a 5m window rollover.
+    """Keep the live snapshot warm when UI is active; on rollover; or rarely when idle.
+    This avoids burning phone CPU when nobody is looking at the dashboard.
     """
+    last_rollover = None
     while not (stop_event and stop_event.is_set()):
         try:
-            status_snapshot(force=True)
+            win = bot.window_start()
+            rollover = (win != last_rollover)
+            if rollover or _ui_recently_active():
+                status_snapshot(force=True)
+                last_rollover = win
         except Exception:
             pass
         next_at = bot.window_start() + 300
-        wait_s = min(BACKGROUND_REFRESH_SECONDS,
-                     max(0.2, next_at - time.time()))
+        base = BACKGROUND_REFRESH_SECONDS if _ui_recently_active() else IDLE_REFRESH_SECONDS
+        wait_s = min(base, max(0.2, next_at - time.time()))
         if stop_event:
             stop_event.wait(wait_s)
         else:
@@ -862,6 +974,7 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             while not self.close_connection:
                 try:
+                    _mark_client_seen()
                     data = status_snapshot()
                     did = id(data)
                     if did != last_id:
@@ -873,7 +986,7 @@ class Handler(SimpleHTTPRequestHandler):
                         last_hb = time.time()
                 except Exception:
                     pass
-                time.sleep(0.4)
+                time.sleep(2.0)  # perf: reduce busy polling/heat; cache/refresh handles freshness
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
@@ -884,18 +997,27 @@ class Handler(SimpleHTTPRequestHandler):
         if any(part.startswith('.') for part in path.split('/')):
             return self._json({"error": "not found"}, 404)
         if path == "/api/status":
+            _mark_client_seen()
             return self._json(status_snapshot(force="force=1" in u.query))
         if path == "/api/stream":
+            _mark_client_seen()
             return self.stream()
         if path == "/api/report":
+            _mark_client_seen()
             return self._json({**paper_summary(), "verdicts": verdict_summary(),
                                "calibration": calibration_summary(),
                                "learning": learning_summary(),
                                "data_coverage": data_coverage(),
                                "whales": whale_watch(),
-                               "deployment": bot.deployment_status()})
+                               "deployment": bot.deployment_status(),
+                               "integrity": bot.integrity_report()})
+        if path == "/api/integrity":
+            _mark_client_seen()
+            return self._json(bot.integrity_report())
         if path == "/api/health":
             return self._json({"ok": True, "bot": bot_state()})
+        if path == "/api/autofix":
+            return self._json(bot.compute_autofix_suggestion())
         if path in ("/", ""):
             self.path = "/index.html"
         return super().do_GET()
@@ -906,6 +1028,18 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        # APK assets carry a fixed 1980 zip mtime; without explicit caching the
+        # WebView heuristically caches "/" for years and ignores app updates.
+        # The shell must always revalidate against the local server.
+        try:
+            p = urlparse(self.path).path
+            if not p.startswith("/api/"):
+                if p in ("/", "/index.html", "/sw.js"):
+                    self.send_header("Cache-Control", "no-store, max-age=0")
+                else:
+                    self.send_header("Cache-Control", "no-cache, must-revalidate")
+        except Exception:
+            pass
         super().end_headers()
 
     def do_POST(self):
@@ -920,6 +1054,12 @@ class Handler(SimpleHTTPRequestHandler):
                 out = start_bot()
             elif path == "/api/bot/stop":
                 out = stop_bot()
+            elif path == "/api/autofix/enable":
+                out = bot.set_autofix_enabled(True)
+            elif path == "/api/autofix/disable":
+                out = bot.set_autofix_enabled(False)
+            elif path == "/api/autofix/run":
+                out = bot.compute_autofix_suggestion()
             else:
                 return self._json({"error": "not found"}, 404)
         except Exception as e:
@@ -930,6 +1070,51 @@ class Handler(SimpleHTTPRequestHandler):
         return self._json(out)
 
 
+_INPROC_BOT_STARTED = False
+
+def start_inprocess_bot_supervisor():
+    """Android standalone: run the bot loop as a supervised in-process thread.
+
+    The APK has no separate `python btc5m_bot.py` process, so subprocess start
+    does not apply. This guarantees exactly one bot loop, restarts it on crash,
+    and keeps the heartbeat/in-process status accurate. Desktop runs (no
+    WAAN_APP_DIR) keep using an externally managed bot.
+    """
+    global _INPROC_BOT_STARTED
+    if _INPROC_BOT_STARTED:
+        return
+    if not os.environ.get("WAAN_APP_DIR"):
+        return
+    _INPROC_BOT_STARTED = True
+
+    def _supervise():
+        import traceback
+        while True:
+            try:
+                if bot.STOP_FILE.exists():
+                    time.sleep(10)
+                    continue
+                bot.IN_PROCESS_RUNNING = True
+                bot.run_loop()
+            except Exception:
+                try:
+                    LOGS.mkdir(parents=True, exist_ok=True)
+                    with (LOGS / "bot_thread.log").open("a") as f:
+                        f.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "\n")
+                        f.write(traceback.format_exc() + "\n")
+                except Exception:
+                    pass
+                time.sleep(10)
+            finally:
+                try:
+                    bot.IN_PROCESS_RUNNING = False
+                except Exception:
+                    pass
+            time.sleep(5)
+
+    threading.Thread(target=_supervise, daemon=True, name="waan-bot-supervisor").start()
+
+
 def main():
     if not MOBILE.exists():
         raise SystemExit(f"missing mobile dir: {MOBILE}")
@@ -938,6 +1123,7 @@ def main():
     _refresh_stop.clear()
     threading.Thread(target=background_refresh, args=(_refresh_stop,),
                      daemon=True, name="btc5m-self-refresh").start()
+    start_inprocess_bot_supervisor()
     print(f"BTC 5m app: http://{HOST}:{PORT}  (paper only, Ctrl-C to stop)")
     try:
         srv.serve_forever()

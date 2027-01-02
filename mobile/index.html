@@ -164,11 +164,10 @@
 <div id="bgArt" aria-hidden="true"></div>
 <button id="installBtn" type="button" style="display:none" aria-hidden="true"></button>
 <div id="bgShade" aria-hidden="true"></div>
-<header class="top" style="align-items:flex-start;gap:12px">
-  <img src="assets/waan-logo.png" alt="Waan logo" style="width:52px;height:52px;border-radius:14px;object-fit:cover;background:transparent !important;flex:none">
-  <div style="min-width:0">
-    <img src="assets/waan-brand.png" alt="Waan" style="display:block;width:min(260px,62vw);max-width:100%;height:auto;background:transparent !important;">
-    <div class="sub" style="margin-top:8px">BTC 5m Up/Down · Polymarket US · paper trading</div>
+<header class="top" style="align-items:center;justify-content:center;gap:12px;text-align:center">
+  <div style="min-width:0;width:100%;display:flex;flex-direction:column;align-items:center">
+    <img src="assets/waan-brand.png" alt="Waan" style="display:block;width:min(260px,62vw);max-width:100%;height:auto;margin:0 auto;background:transparent !important;">
+    <div class="sub" style="margin-top:8px;text-align:center">BTC 5m Up/Down · Polymarket US · paper trading</div>
   </div>
 </header>
 <p class="reorder-hint">Tip: press and hold a section, then drag to move it up or down.</p>
@@ -177,7 +176,6 @@
   <div class="swipe-tabs">
     <button class="swipe-tab active" data-slide="0" type="button">Current window</button>
     <button class="swipe-tab" data-slide="1" type="button">Paper results</button>
-    <button class="swipe-tab" data-slide="2" type="button">Whale watch</button>
   </div>
   <div class="swipe-track" id="swipeTrack">
     <div class="swipe-slide">
@@ -194,6 +192,13 @@
       <div class="sub" id="monText">Checking app + bot connection…</div>
     </div>
     <div class="pulse-wrap" aria-hidden="true"><canvas id="monPulse" width="192" height="68"></canvas></div>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:8px;padding:8px 10px;border-radius:10px;background:#141922;border:1px solid #232a38">
+    <div style="min-width:0">
+      <div style="font-size:11px;font-weight:700;color:#dce3f2">Auto-fix tuning <span id="autofixBadge" class="badge warn" style="margin-left:6px">OFF</span></div>
+      <div id="autofixText" class="sub" style="font-size:10px;color:#8b96ab;margin-top:3px;line-height:1.35">Guarded: only adjusts confidence within safe bounds.</div>
+    </div>
+    <button id="autofixBtn" type="button" style="background:#1a2233;color:#dce3f2;border:1px solid #2a3550;border-radius:8px;padding:7px 10px;font-size:11px;font-weight:700;flex:none">Turn on</button>
   </div>
 
   <div class="verdict wait" id="verdictBox" aria-live="polite">
@@ -227,45 +232,9 @@
   <div id="tradeList"></div>
 </div>
     </div>
-    <div class="swipe-slide">
-<div class="card" aria-label="Whale watch" style="padding:0;border:0;background:transparent" id="whaleCard">
-  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 10px">
-    <h2 style="font-size:12px;font-weight:700;color:#dce3f2;margin:0">Whale watch — big money movement</h2>
-    <button id="whaleRefreshBtn" type="button" style="background:#1a2233;color:#dce3f2;border:1px solid #2a3550;border-radius:8px;padding:6px 10px;font-size:11px;font-weight:700">↻ Refresh</button>
+    
   </div>
-  <div id="whaleRefreshStatus" class="note" style="text-align:center;margin:2px 0 6px;min-height:16px"></div>
-  <div id="whalePullHint" class="note" style="text-align:center;margin:0 0 6px;min-height:14px;opacity:.85">↓ Pull down to refresh whale data</div>
-  <div class="inner" id="whaleInner">
-  <div style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 6px">
-    <span style="font-size:11px;color:#2ee59d;font-weight:700">● Buying</span>
-    <span style="font-size:11px;color:#ff6b6b;font-weight:700">● Selling</span>
-    <span style="font-size:11px;color:#7dd3fc;font-weight:700">● Net money flow</span>
-    <span style="font-size:11px;color:#dce3f2;font-weight:700;margin-left:auto">LIVE</span>
-  </div>
-  <canvas id="whaleFlowChart" height="190" style="width:100%;height:190px;display:block;margin:0 0 6px;border-radius:14px;background:rgba(0,0,0,0.10);border:1px solid rgba(255,255,255,0.12);box-shadow:0 8px 24px rgba(0,0,0,.25)"></canvas>
-  <div id="whaleFlowChartNote" class="note" style="margin:2px 0 8px;min-height:14px"></div>
-  <div class="grid" id="whaleStats">
-    <div class="stat"><div class="k">Buy flow</div><div class="v" id="whaleBuy">—</div></div>
-    <div class="stat"><div class="k">Sell flow</div><div class="v" id="whaleSell">—</div></div>
-    <div class="stat"><div class="k">Net flow</div><div class="v" id="whaleNet">—</div></div>
-    <div class="stat"><div class="k">Order book</div><div class="v" id="whaleBook">—</div></div>
-    <div class="stat"><div class="k">Aggressive taker (spot)</div><div class="v" id="whaleTakerSpot">—</div></div>
-    <div class="stat"><div class="k">Futures taker (5m)</div><div class="v" id="whaleTakerFut">—</div></div>
-  </div>
-  <div id="whaleAlert" class="signal wait" style="margin-top:12px">No whale alert right now.</div>
-  <div class="grid" id="moveContext" style="margin-top:12px">
-    <div class="stat"><div class="k">5m range / cascade risk</div><div class="v" id="ctxMove">—</div></div>
-    <div class="stat"><div class="k">Liquidity timing</div><div class="v" id="ctxTiming">—</div></div>
-  </div>
-  <p class="note" id="ctxNote" style="margin-top:8px"></p>
-  <p class="note" id="whaleNote" style="margin-top:8px"></p>
-  <div id="whaleList" style="margin-top:10px"><p class="note">Loading recent trades…</p></div>
-  <div id="whaleLargest" style="margin-top:10px"></div>
-  </div>
-</div>
-    </div>
-  </div>
-  <div class="swipe-dots" id="swipeDots"><span class="active"></span><span></span><span></span></div>
+  <div class="swipe-dots" id="swipeDots"><span class="active"></span><span></span></div>
 </div>
 
 
@@ -512,18 +481,30 @@ function drawChart(live){
     ctx.restore();
   }
 
-  // Soft area fill under the price line
+  function traceSmooth(points){
+    if(!points.length) return;
+    if(points.length === 1){ ctx.moveTo(points[0].x, points[0].y); return; }
+    ctx.moveTo(points[0].x, points[0].y);
+    if(points.length === 2){ ctx.lineTo(points[1].x, points[1].y); return; }
+    for(let i=1;i<points.length-1;i++){
+      const xc = (points[i].x + points[i+1].x) / 2;
+      const yc = (points[i].y + points[i+1].y) / 2;
+      ctx.quadraticCurveTo(points[i].x, points[i].y, xc, yc);
+    }
+    const n = points.length-1;
+    ctx.quadraticCurveTo(points[n-1].x, points[n-1].y, points[n].x, points[n].y);
+  }
+  const ptsLine = series.map(p => ({x:X(p.t), y:Y(p.c)}));
+
+  // Soft area fill under the price line (smooth)
   ctx.save();
   ctx.beginPath();
-  for (let i=0;i<series.length;i++){
-    const x = X(series[i].t), y = Y(series[i].c);
-    if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
-  }
+  traceSmooth(ptsLine);
   ctx.lineTo(X(last.t), padT+ih);
   ctx.lineTo(X(series[0].t), padT+ih);
   ctx.closePath();
   const grad = ctx.createLinearGradient(0, padT, 0, padT+ih);
-  grad.addColorStop(0, upNow ? "rgba(39,194,110,0.22)" : "rgba(242,91,91,0.18)");
+  grad.addColorStop(0, upNow ? "rgba(39,194,110,0.20)" : "rgba(242,91,91,0.16)");
   grad.addColorStop(1, "rgba(0,0,0,0)");
   ctx.fillStyle = grad;
   ctx.fill();
@@ -557,17 +538,16 @@ function drawChart(live){
   drawEma(ema20, "#38bdf8", 1.4, 0.9);  // 20 EMA
   drawEma(ema9,  "#ff8a65", 1.5, 0.95); // 9 EMA
 
-  // BTC price line
+  // BTC price line (smooth/flowing)
   ctx.save();
   ctx.beginPath();
-  for (let i=0;i<series.length;i++){
-    const x = X(series[i].t), y = Y(series[i].c);
-    if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
-  }
+  traceSmooth(ptsLine);
   ctx.strokeStyle = lineColor;
-  ctx.lineWidth = 2;
+  ctx.lineWidth = 2.8;
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
+  ctx.shadowColor = "rgba(242,180,92,0.22)";
+  ctx.shadowBlur = 8;
   ctx.stroke();
   ctx.restore();
 
@@ -859,6 +839,20 @@ function render(d){
     const rate = wr;
     return `<div class="strat"><div><div class="nm">${label[0]}</div><div class="ds">${label[1]} · ${n} trades · ${wins}W/${losses}L · win rate ${rate}</div></div><div class="amt"><b class="${cls}">${pnl>=0?"+":""}${fmt$(pnl).replace("$","$")}</b><span class="s">pnl</span></div></div>`;
   }).join("");
+  const byType = paper.by_type || {};
+  const normal = byType.normal || {};
+  const forced = byType.forced_best_window || {};
+  const forcedN = Number(forced.trades||0);
+  // Show breakdown only when there is a meaningful split (avoid duplicate rows).
+  if (forcedN > 0){
+    const trow = (k,label)=>{
+      const x=byType[k]||{}; const n=x.trades||0; const w=x.wins||0; const l=Math.max(0,n-w);
+      const wr=n?((w/n)*100).toFixed(0)+"%":"—"; const pnl=Number(x.pnl_net||0);
+      const cls=pnl>=0?"up":"down";
+      return `<div class="strat"><div><div class="nm">${label}</div><div class="ds">${n} trades · ${w}W/${l}L · win rate ${wr}</div></div><div class="amt"><b class="${cls}">${pnl>=0?"+":""}${fmt$(pnl).replace("$","$")}</b><span class="s">pnl</span></div></div>`;
+    };
+    $("stratList").innerHTML += `<div class="note" style="margin:6px 0 2px">Entry breakdown</div>` + trow("normal","Normal entries") + trow("forced_best_window","Forced best-window entries");
+  }
 
   const cal = d.calibration || {};
   $("calibrationNote").textContent = cal.windows
@@ -874,7 +868,8 @@ function render(d){
 
   renderLearning(d);
   renderDataCoverage(d);
-  renderWhaleWatch(d);
+  // whale watch chart/list UI removed (bot keeps whale context internally);
+  renderWindowContext(d);
   renderMonitor(d, lastReport);
   renderLearnDash(lastReport);
 
@@ -1038,6 +1033,7 @@ function drawWhaleFlowChart(){
   const note = $("whaleFlowChartNote"); if(note) note.textContent = msg + " (Live 5m chart)";
 }
 function startWhaleLiveChart(){
+  return; // whale UI removed
   if(whaleChartTimer) return;
   whaleChartTimer = setInterval(()=>{
     // keep chart moving even between polls
@@ -1155,6 +1151,37 @@ function renderWhaleWatch(d){
 }
 
 
+function renderWindowContext(d){
+  d = d || {};
+  const ctx = d.market_context || {};
+  const w = d.whales || {};
+  const move = ctx.cascade_risk || {};
+  const timing = ctx.timing || {};
+  const moveEl = $("ctxMove");
+  if (moveEl){
+    const pct = move.move_pct;
+    moveEl.textContent = pct != null ? `${Number(pct).toFixed(2)}% range (${move.risk||"unknown"})` : "—";
+    moveEl.className = "v " + (move.risk==="high"?"down":move.risk==="medium"?"":"up");
+  }
+  const tEl = $("ctxTiming");
+  if (tEl){
+    tEl.textContent = timing.session ? `${timing.session} (${timing.liquidity||""})` : "—";
+    tEl.className = "v " + (timing.liquidity==="thin"?"down":timing.liquidity==="thicker"?"up":"");
+  }
+  const cn = $("ctxNote");
+  if (cn){
+    const parts = [];
+    if (move.note) parts.push(move.note);
+    if (timing.note) parts.push(timing.note);
+    const ob = ctx.order_book || w.depth || {};
+    if (ob.near_usd_0_5pct != null) parts.push(`Depth within ±0.5% of mid: ${fmt$(ob.near_usd_0_5pct)} (±1%: ${fmt$(ob.near_usd_1pct||0)}). ${ob.depth_note||""}`);
+    if (ctx.inflow_note) parts.push(ctx.inflow_note);
+    cn.textContent = parts.join(" ");
+  }
+}
+
+
+
 function renderLearnDash(report){
   const el = $("learnDash");
   if (!el) return;
@@ -1168,7 +1195,30 @@ function renderLearnDash(report){
     if(!s) return "";
     return `<div class="stat"><div class="k">${name}</div><div class="v" style="font-size:14px">${s.wins}/${s.n} (${fmtPct(s.win_rate)})</div><div class="note" style="margin-top:4px">Net ${fmtPnl(s.pnl_net)} · avg ${fmtPnl(s.avg_pnl)}</div></div>`;
   }
-  const rollingHtml = `<div class="grid" style="margin-top:0">${statCard("Last 20",R.last_20)}${statCard("Last 50",R.last_50)}${statCard("All resolved",R.all)}</div>`;
+  const all = R.all || {};
+  const hr = R.last_60m || {};
+  const net = Number(all.pnl_net || 0);
+  const hrNet = Number(hr.pnl_net || 0);
+  const netCls = net >= 0 ? "up" : "down";
+  const heroNet = (net >= 0 ? "+" : "−") + "$" + Math.abs(net).toFixed(2);
+  const hrNetTxt = (hrNet >= 0 ? "+" : "−") + "$" + Math.abs(hrNet).toFixed(2);
+  const netBorder = net >= 0 ? "rgba(46,229,157,.38)" : "rgba(255,107,107,.38)";
+  const netBgA = net >= 0 ? "rgba(46,229,157,.12)" : "rgba(255,107,107,.12)";
+  const rollingHtml = `
+  <div style="margin-top:0;padding:15px 16px;border-radius:16px;border:1px solid ${netBorder};background:linear-gradient(160deg,${netBgA},rgba(20,25,34,.62))">
+    <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:14px;flex-wrap:wrap">
+      <div style="min-width:0">
+        <div class="k" style="margin-bottom:3px">Total net · all resolved</div>
+        <div class="${netCls}" style="font-size:38px;font-weight:900;line-height:1.02;letter-spacing:-0.5px">${heroNet}</div>
+        <div class="note" style="margin-top:7px">${all.wins ?? 0}W / ${(all.n ?? 0) - (all.wins ?? 0)}L · ${fmtPct(all.win_rate)} win · avg ${fmtPnl(all.avg_pnl)}/trade · ${all.n ?? 0} settled</div>
+      </div>
+      <div style="text-align:right;flex:none;padding:9px 13px;border-radius:13px;background:rgba(0,0,0,.24);border:1px solid #232c3e;min-width:118px">
+        <div class="k" style="font-size:10px;letter-spacing:.4px">LAST 60 MIN</div>
+        <div class="${hrNet >= 0 ? "up" : "down"}" style="font-size:22px;font-weight:800;line-height:1.25">${hr.n ? hrNetTxt : "$0.00"}</div>
+        <div class="note" style="margin-top:1px">${hr.n ? `${hr.wins}/${hr.n} · ${fmtPct(hr.win_rate)}` : "no closed trades"}</div>
+      </div>
+    </div>
+  </div>`;
   const cal = L.calibration_score || {};
   const candN = L.candidates_logged || 0;
   const calHtml = `<div class="grid" style="margin-top:10px">
@@ -1255,6 +1305,7 @@ function renderLearning(d){
 }
 
 let lastReport = null;
+let lastData = null;
 let appConnected = false;
 let lastGoodFetchAt = 0;
 
@@ -1291,6 +1342,9 @@ function drawMonitorPulse(){
 
 function monitorMessage(status, report){
   const bot = (status && status.bot) || {};
+  const af = (status && status.autofix) || {};
+  const autofixOn = !!af.enabled;
+  const afText = autofixOn ? "Auto-fix: ON (guarded)." : "Auto-fix: OFF.";
   const recent = (report && report.recent) || [];
   const lastResolved = recent.find(t => t && (t.outcome === "lost" || t.outcome === "won"));
   const botRunning = !!bot.running;
@@ -1310,14 +1364,14 @@ function monitorMessage(status, report){
     const opposite = (side === "YES" && modelDown) || (side === "NO" && modelUp);
     const lossTs = lastLoss.ts ? new Date(lastLoss.ts).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) : "recent";
     if (opposite) {
-      return {level:"ok", badge:"FIX APPLIED", text:`Loss ${lossTs} — Detected: opposite-side entry (${side} @ ${(paid*100).toFixed(0)}¢, model leaned ${modelUp?"UP":"DOWN"}). Fix: block opposite-side on clear lean (<=45%/>=55%) [APPLIED]. Auto-fix: OFF (manual only).`};
+      return {level:"ok", badge:"FIX APPLIED", text:`Loss ${lossTs} — Detected: opposite-side entry (${side} @ ${(paid*100).toFixed(0)}¢, model leaned ${modelUp?"UP":"DOWN"}). Fix: block opposite-side on clear lean (<=45%/>=55%) [APPLIED]. ${afText}`};
     }
-    return {level:"warn", badge:"REVIEWING", text:`Loss ${lossTs} — Detected: model-direction miss (${side} @ ${(paid*100).toFixed(0)}¢). Suggested: collect more samples / tighten confidence after review [NOT auto-applied]. Auto-fix: OFF.`};
+    return {level:"warn", badge:"REVIEWING", text:`Loss ${lossTs} — Detected: model-direction miss (${side} @ ${(paid*100).toFixed(0)}¢). Suggested: collect more samples / tighten confidence after review. ${afText}`};
   }
   if (lastResolved && lastResolved.outcome === "won") {
-    return {level:"ok", badge:"STABLE", text:`Last resolved trade won (${lastResolved.side} @ ${(Number(lastResolved.paid_price)*100).toFixed(0)}¢). App connected · bot running · monitoring.`};
+    return {level:"ok", badge:"STABLE", text:`Last resolved trade won (${lastResolved.side} @ ${(Number(lastResolved.paid_price)*100).toFixed(0)}¢). App connected · bot running · monitoring. ${afText}`};
   }
-  return {level:"ok", badge:"LIVE", text:"App connected · bot running. Monitoring for next trade."};
+  return {level:"ok", badge:"LIVE", text:`App connected · bot running. Monitoring for next trade. ${afText}`};
 }
 
 function renderMonitor(status, report){
@@ -1334,6 +1388,40 @@ function renderMonitor(status, report){
 }
 setInterval(drawMonitorPulse, 900);
 
+function renderAutofix(d){
+  const af = (d && d.autofix) || {};
+  const badge = $("autofixBadge");
+  const text = $("autofixText");
+  const btn = $("autofixBtn");
+  if (!badge || !text || !btn) return;
+  const enabled = !!af.enabled;
+  badge.textContent = enabled ? "ON" : "OFF";
+  badge.className = "badge " + (enabled ? "ok" : "warn");
+  btn.textContent = enabled ? "Turn off" : "Turn on";
+  const ov = (af.confidence_req_override ?? "default");
+  const wr = (typeof af.win_rate === "number") ? (af.win_rate*100).toFixed(1)+"%" : "—";
+  const n = (af.recent_n ?? af.resolved_n ?? "—");
+  const reason = af.reason || (enabled ? "enabled" : "disabled");
+  text.textContent = `Guarded auto-tuning ${enabled ? "enabled" : "off"}. conf=${ov} · recent WR=${wr} (n=${n}) · ${reason}`;
+}
+async function toggleAutofix(){
+  const btn = $("autofixBtn");
+  if (btn) btn.disabled = true;
+  try{
+    const d = lastData || {};
+    const enabled = !!(d.autofix && d.autofix.enabled);
+    const url = getApiBase() + (enabled ? "/api/autofix/disable" : "/api/autofix/enable");
+    const r = await fetch(url, {method:"POST"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    refresh(true);
+  }catch(e){
+    const t=$("autofixText"); if(t) t.textContent = "Auto-fix toggle failed: " + String(e);
+  }finally{
+    if (btn) btn.disabled = false;
+  }
+}
+document.addEventListener("click", (e)=>{ if (e.target && e.target.id === "autofixBtn") toggleAutofix(); });
+
 function refresh(force=false){
   lastRefreshAt = Date.now();
   if (inflight){
@@ -1349,15 +1437,17 @@ function refresh(force=false){
     .then(async d => {
       appConnected = true;
       lastGoodFetchAt = Date.now();
+      lastData = d;
       // fetch report for monitor/loss context (best-effort)
       try {
         const rr = await fetch(getApiBase() + "/api/report", {cache:"no-store"});
         if (rr.ok) lastReport = await rr.json();
       } catch(_e) {}
       if (d && (!d.server_time || d.server_time >= lastServerTime - 2)) render(d);
+      renderAutofix(d);
       renderMonitor(d, lastReport);
       renderLearnDash(lastReport);
-    })
+        })
     .catch(e => {
       appConnected = false;
       renderMonitor(null, lastReport);
@@ -1695,8 +1785,7 @@ function initWhaleRefresh(){
 initServerSetting();
 initSwipeDeck();
 initSectionReorder();
-initWhaleRefresh();
-startWhaleLiveChart();
+// whale watch UI removed
 connectStream();
 refresh(false);
 </script>

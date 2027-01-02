@@ -8,3 +8,15 @@ mobile/BTC5mBot-debug.apk
 *.bak2
 .env.backup
 .env.paperbak
+
+# Android / build
+android-standalone/.gradle/
+android-standalone/build/
+android-standalone/app/build/
+android-standalone/local.properties
+android-standalone/**/.env
+android-standalone/**/seed_data/.env
+*.apk
+*.aab
+*.keystore
+*.jks

@@ -45,13 +45,35 @@ import re
 import statistics
 import sys
 import time
+import threading
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parent
+CODE_DIR = Path(__file__).resolve().parent
+# In the Android APK the launcher sets WAAN_APP_DIR to the writable per-app
+# data dir (where .env and logs are imported). Use it; otherwise run from code dir.
+BASE = Path(os.environ.get("WAAN_APP_DIR") or CODE_DIR)
 LOG_DIR = BASE / "logs"
 STOP_FILE = BASE / "STOP"
+HEARTBEAT_FILE = LOG_DIR / "bot.heartbeat"
+# Set True by an in-process launcher (Android service thread); external process leaves False.
+IN_PROCESS_RUNNING = False
+
+def _start_heartbeat(interval_s=10):
+    """Touch a heartbeat file so the UI can tell the loop is alive even when the
+    bot runs as an in-process thread (Android), where PID/cmdline checks fail."""
+    def _beat():
+        while True:
+            try:
+                LOG_DIR.mkdir(parents=True, exist_ok=True)
+                HEARTBEAT_FILE.write_text(str(int(time.time())))
+            except Exception:
+                pass
+            time.sleep(interval_s)
+    t = threading.Thread(target=_beat, daemon=True, name="waan-bot-heartbeat")
+    t.start()
+    return t
 GATEWAY = "https://gateway.polymarket.us/v1"
 
 # Optional local .env (never commit secrets). Existing env vars win.
@@ -68,9 +90,9 @@ MAX_DRAWDOWN_PCT = float(os.environ.get("MAX_DRAWDOWN_PCT", "10"))  # % of bankr
 
 # ---- enforced parameter table (change here, nowhere else) ----
 TARGET_PROFIT = 1.00            # legacy reference (A now sizes by risk budget)
-MAX_STAKE_PER_WINDOW = 1.00     # USD max gross stake per trade/window (hard cap)
+MAX_STAKE_PER_WINDOW = float(os.environ.get("MAX_STAKE_PER_WINDOW", "1.00"))  # USD max gross stake per trade/window (cap, env-tunable)
 MAX_CONTRACTS = 100.0
-MIN_EDGE = 0.06                 # baseline edge floor (learning may tune within hard bounds)
+MIN_EDGE = float(os.environ.get('MIN_EDGE', '0.06'))  # baseline edge floor (env-tunable, hard-bounded)
 MIN_EDGE_HARD_FLOOR = 0.04      # learning can never go below 4c edge after fees
 MIN_EDGE_HARD_CEIL = 0.10       # ...or above 10c
 TARGET_PROFIT_MIN = 0.50        # legacy learned bounds (not used as hard target)
@@ -97,10 +119,151 @@ if A_MIN_STAKE_USD < 1.00:
     A_MIN_STAKE_USD = 1.00
 
 
-# Confidence requirement override (paper/learning mode): force the minimum
-# required confidence so the bot trades more eagerly while learning.
-# Set e.g. CONFIDENCE_REQ_OVERRIDE=0.60 to allow trades with conf >= 0.60.
-CONFIDENCE_REQ_OVERRIDE = os.environ.get("CONFIDENCE_REQ_OVERRIDE", "").strip() or None
+AUTO_FIX_TUNING = os.environ.get("AUTO_FIX_TUNING", "0").strip() == "1"
+AUTOFIX_STATE_FILE = LOG_DIR / "autofix_state.json"
+AUTOFIX_AUDIT_FILE = LOG_DIR / "autofix_audit.jsonl"
+AUTOFIX_MIN_RESOLVED = 20
+AUTOFIX_COOLDOWN_RESOLVED = 10
+AUTOFIX_CONF_MIN = 0.45
+AUTOFIX_CONF_MAX = 0.62
+
+def _load_autofix_state():
+    try:
+        if AUTOFIX_STATE_FILE.exists():
+            return json.loads(AUTOFIX_STATE_FILE.read_text())
+    except Exception:
+        pass
+    return {"enabled": bool(AUTO_FIX_TUNING), "confidence_req_override": None, "reason": "default", "updated_utc": None, "last_resolved_n": 0}
+
+def _save_autofix_state(state):
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = AUTOFIX_STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2))
+        tmp.replace(AUTOFIX_STATE_FILE)
+    except Exception:
+        pass
+
+def _append_autofix_audit(row):
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with AUTOFIX_AUDIT_FILE.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+    except Exception:
+        pass
+
+def autofix_enabled():
+    st = _load_autofix_state()
+    if "enabled" in st:
+        return bool(st.get("enabled"))
+    return bool(AUTO_FIX_TUNING)
+
+def set_autofix_enabled(enabled: bool):
+    st = _load_autofix_state()
+    st["enabled"] = bool(enabled)
+    st["updated_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    st["reason"] = "manual_toggle"
+    _save_autofix_state(st)
+    _append_autofix_audit({"ts_utc": st["updated_utc"], "event": "toggle", "enabled": bool(enabled)})
+    return st
+
+def _resolved_paper_trades():
+    try:
+        rows = _load_jsonl(LOG_DIR / "paper_trades.jsonl")
+        res_rows = _load_jsonl(LOG_DIR / "resolutions.jsonl")
+    except Exception:
+        rows, res_rows = [], []
+    # Trades are written at entry (no outcome); outcomes are joined from
+    # resolutions.jsonl. Settle them here so auto-fix sees the real sample.
+    res = {}
+    for r in res_rows:
+        if isinstance(r, dict) and r.get("market_slug"):
+            res[r["market_slug"]] = (r.get("priceToBeat"), r.get("settlementPrice"))
+    try:
+        settled = settle_paper_trades(rows, res)
+    except Exception:
+        settled = rows
+    out = []
+    for r in settled:
+        if not isinstance(r, dict):
+            continue
+        outcome = r.get("outcome")
+        if outcome in ("won", "lost"):
+            r = dict(r)
+            r["win"] = (outcome == "won")
+            if r.get("pnl_usd") is None:
+                r["pnl_usd"] = r.get("pnl_net_of_rebate")
+            out.append(r)
+        elif r.get("pnl_usd") is not None or r.get("win") is not None:
+            out.append(r)
+    return out
+
+def compute_autofix_suggestion():
+    """Guarded, evidence-based suggestion. ONLY adjusts confidence_req_override."""
+    st = _load_autofix_state()
+    resolved = _resolved_paper_trades()
+    n = len(resolved)
+    recent = resolved[-30:]
+    wins = sum(1 for r in recent if bool(r.get("win")) or (isinstance(r.get("pnl_usd"), (int,float)) and float(r.get("pnl_usd",0)) > 0))
+    losses = len(recent) - wins
+    wr = (wins / len(recent)) if recent else None
+    pnl = sum(float(r.get("pnl_usd") or 0.0) for r in recent)
+    cur = st.get("confidence_req_override")
+    try:
+        cur_v = float(cur) if cur is not None else None
+    except Exception:
+        cur_v = None
+    if not autofix_enabled():
+        return {"enabled": False, "applied": False, "reason": "disabled_frozen" if cur_v is not None else "disabled_normal_rules", "confidence_req_override": cur, "resolved_n": n, "recent_n": len(recent), "win_rate": wr, "pnl_30": round(pnl,4)}
+    if len(recent) < AUTOFIX_MIN_RESOLVED:
+        return {"enabled": True, "applied": False, "reason": f"need_{AUTOFIX_MIN_RESOLVED}_resolved_trades", "confidence_req_override": cur, "resolved_n": n, "recent_n": len(recent), "win_rate": wr, "pnl_30": round(pnl,4)}
+    last_n = int(st.get("last_resolved_n") or 0)
+    if n - last_n < AUTOFIX_COOLDOWN_RESOLVED and st.get("confidence_req_override") is not None:
+        return {"enabled": True, "applied": False, "reason": "cooldown", "confidence_req_override": cur, "resolved_n": n, "recent_n": len(recent), "win_rate": wr, "pnl_30": round(pnl,4)}
+
+    # Start from current effective base (default 0.52) when unset.
+    base = cur_v
+    if base is None:
+        base = 0.52
+    new_v = base
+    reason = "no_change"
+    if wr is not None and wr < 0.55:
+        new_v = min(AUTOFIX_CONF_MAX, round(base + 0.02, 2))
+        reason = "win_rate_low_raise_conf"
+    elif wr is not None and wr > 0.80 and pnl > 0:
+        new_v = max(AUTOFIX_CONF_MIN, round(base - 0.01, 2))
+        reason = "win_rate_high_relax_conf_slightly"
+    else:
+        reason = "within_target_band"
+
+    changed = (cur_v is None) or (abs(new_v - cur_v) >= 0.001)
+    st.update({
+        "enabled": True,
+        "confidence_req_override": f"{new_v:.2f}",
+        "reason": reason,
+        "updated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "last_resolved_n": n,
+        "basis": {"recent_n": len(recent), "wins": wins, "losses": losses, "win_rate": round(wr,4) if wr is not None else None, "pnl_30": round(pnl,4)}
+    })
+    _save_autofix_state(st)
+    if changed:
+        _append_autofix_audit({"ts_utc": st["updated_utc"], "event": "autofix_apply", "confidence_req_override": st["confidence_req_override"], "reason": reason, "basis": st["basis"]})
+    return {"enabled": True, "applied": changed, "reason": reason, "confidence_req_override": st["confidence_req_override"], "resolved_n": n, "recent_n": len(recent), "win_rate": wr, "pnl_30": round(pnl,4)}
+
+def effective_confidence_req_override():
+    st = _load_autofix_state()
+    v = st.get("confidence_req_override")
+    try:
+        if v is None or str(v).strip() == "":
+            return None
+        fv = float(v)
+        if AUTOFIX_CONF_MIN <= fv <= AUTOFIX_CONF_MAX:
+            # When enabled: auto-tune may update this value.
+            # When disabled: keep using last tuned value (frozen), no auto changes.
+            return round(fv, 4)
+    except Exception:
+        return None
+    return None
 
 # Full-window trading: no fixed "35s only" lock. The bot may evaluate the whole
 # 5-minute chart and take a paper trade any time confidence (backed by historical
@@ -1241,9 +1404,13 @@ def _append_jsonl(path, row):
 def _load_jsonl(path):
     path = Path(path)
     if not path.exists():
-        seed = BASE / "seed" / path.name
-        if seed.exists():
-            path = seed
+        for seed in (BASE / "seed" / path.name,
+                     CODE_DIR / "seed" / path.name,
+                     CODE_DIR / "seed_data" / "logs" / path.name,
+                     CODE_DIR / "seed_data" / path.name):
+            if seed.exists():
+                path = seed
+                break
         else:
             return []
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
@@ -1281,6 +1448,117 @@ def regime_from_profile(profile):
     return "high_vol"
 
 
+def _calibration_pairs(verdicts=None, resolutions=None):
+    """Resolved (predicted_up_prob, outcome_up) pairs from verdicts."""
+    verdicts = _load_jsonl(LOG_DIR / "verdicts.jsonl") if verdicts is None else verdicts
+    resolutions = _load_jsonl(LOG_DIR / "resolutions.jsonl") if resolutions is None else resolutions
+    res = {r["market_slug"]: (r["priceToBeat"], r["settlementPrice"]) for r in resolutions}
+    out = []
+    for v in verdicts:
+        r = res.get(v.get("market_slug"))
+        fair = v.get("fair_up")
+        if not r or fair is None:
+            continue
+        ptb, settle = r
+        outcome = 1.0 if settle >= ptb - 1e-9 else 0.0
+        out.append((float(fair), outcome))
+    return out
+
+
+def apply_probability_calibration(p, T=1.0, clip_lo=0.05, clip_hi=0.95):
+    """Shrink overconfident probabilities toward 0.5 (temperature scaling) + clip.
+
+    T>1 softens extremes. T==1.0 is a true no-op (no clip, no change) so we
+    never worsen a well-calibrated model by default. Used for Brier/calibration
+    reporting only; does NOT change trade decisions unless explicitly wired in.
+    """
+    try:
+        x = float(p)
+    except Exception:
+        return p
+    x = min(1.0, max(0.0, x))
+    t = float(T) if T and float(T) > 0 else 1.0
+    if abs(t - 1.0) < 1e-9:
+        return x
+    y = 0.5 + (x - 0.5) / t
+    return min(float(clip_hi), max(float(clip_lo), y))
+
+
+def fit_probability_temperature(pairs, min_n=60, lo=1.0, hi=3.0, step=0.05):
+    """Fit temperature T minimizing Brier score on (p, outcome) pairs.
+
+    Constrained to T>=1.0 (soften-only) to avoid overfitting into sharpening.
+    Adopts only when walk-forward test Brier also improves (or is equal).
+    REPORTING/AUDIT only; never changes trade decisions.
+    """
+    if len(pairs) < min_n:
+        return {"ok": False, "reason": f"need {min_n} samples, have {len(pairs)}", "n": len(pairs)}
+    def brier(T, seq=pairs):
+        return sum((apply_probability_calibration(p, T=T) - o) ** 2 for p, o in seq) / len(seq)
+    def fit(ts):
+        bt, bb = 1.0, brier(1.0, ts)
+        x = lo
+        while x <= hi + 1e-9:
+            bv = brier(x, ts)
+            if bv < bb - 1e-9:
+                bt, bb = x, bv
+            x = round(x + step, 10)
+        return bt, bb
+    raw = brier(1.0)
+    best_t, best_b = fit(pairs)
+    # walk-forward: fit on first 70%, evaluate on last 30%
+    split = max(min_n // 2, int(len(pairs) * 0.7))
+    train, test = pairs[:split], pairs[split:]
+    wf = {"ok": False}
+    adopted_t = 1.0
+    if len(test) >= 20 and len(train) >= 30:
+        t_wf, _ = fit(train)
+        raw_test = brier(1.0, test)
+        cal_test = brier(t_wf, test)
+        wf = {"ok": True, "train_n": len(train), "test_n": len(test), "T": round(t_wf, 3),
+              "raw_brier_test": round(raw_test, 5), "cal_brier_test": round(cal_test, 5),
+              "delta_test": round(cal_test - raw_test, 5)}
+        # adopt only if walk-forward does not harm Brier
+        if cal_test <= raw_test + 1e-6:
+            adopted_t = t_wf
+        else:
+            adopted_t = 1.0
+    else:
+        # insufficient OOS evidence: keep T=1.0
+        adopted_t = 1.0
+    adopted_b = brier(adopted_t)
+    return {"ok": True, "n": len(pairs), "T": round(adopted_t, 3),
+            "T_in_sample": round(best_t, 3),
+            "raw_brier": round(raw, 5), "calibrated_brier": round(adopted_b, 5),
+            "delta": round(adopted_b - raw, 5), "clip": [0.05, 0.95],
+            "walk_forward": wf, "adopted": adopted_t != 1.0}
+
+
+def probability_calibration_report(verdicts=None, resolutions=None):
+    """Report raw vs temperature-calibrated Brier (no decision changes)."""
+    pairs = _calibration_pairs(verdicts, resolutions)
+    fit = fit_probability_temperature(pairs)
+    # per-bucket calibrated view (using fitted T, for display only)
+    T = fit.get("T", 1.0) if fit.get("ok") else 1.0
+    buckets = {}
+    for p, o in pairs:
+        pc = apply_probability_calibration(p, T=T)
+        k = str(min(9, max(0, int(p * 10))))
+        b = buckets.setdefault(k, {"n": 0, "sum_p": 0.0, "sum_pc": 0.0, "sum_o": 0.0, "raw_bs": 0.0, "cal_bs": 0.0})
+        b["n"] += 1; b["sum_p"] += p; b["sum_pc"] += pc; b["sum_o"] += o
+        b["raw_bs"] += (p - o) ** 2; b["cal_bs"] += (pc - o) ** 2
+    out = {}
+    for k, b in sorted(buckets.items(), key=lambda kv: int(kv[0])):
+        out[k] = {"n": b["n"],
+                  "avg_predicted": round(b["sum_p"] / b["n"], 4),
+                  "avg_calibrated": round(b["sum_pc"] / b["n"], 4),
+                  "empirical_up": round(b["sum_o"] / b["n"], 4),
+                  "raw_brier": round(b["raw_bs"] / b["n"], 4),
+                  "calibrated_brier": round(b["cal_bs"] / b["n"], 4)}
+    return {"fit": fit, "buckets": out,
+            "note": "Calibrated probability is for scoring/reporting only; trade decisions still use raw fair_up."}
+
+
 def calibration_brier_report(verdicts=None, resolutions=None):
     """Calibration/Brier report from verdict probabilities vs outcomes."""
     verdicts = _load_jsonl(LOG_DIR / "verdicts.jsonl") if verdicts is None else verdicts
@@ -1288,6 +1566,8 @@ def calibration_brier_report(verdicts=None, resolutions=None):
     res = {r["market_slug"]: (r["priceToBeat"], r["settlementPrice"]) for r in resolutions}
     buckets = {}
     brier_sum = n = 0
+    cal_brier_sum = 0.0
+    pairs = []
     for v in verdicts:
         r = res.get(v.get("market_slug"))
         fair = v.get("fair_up")
@@ -1296,11 +1576,18 @@ def calibration_brier_report(verdicts=None, resolutions=None):
         ptb, settle = r
         outcome = 1.0 if settle >= ptb - 1e-9 else 0.0
         p = float(fair)
+        pairs.append((p, outcome))
         brier_sum += (p - outcome) ** 2
         n += 1
         k = str(min(9, max(0, int(p * 10))))
         b = buckets.setdefault(k, {"n": 0, "sum_p": 0.0, "sum_o": 0.0, "brier_sum": 0.0})
         b["n"] += 1; b["sum_p"] += p; b["sum_o"] += outcome; b["brier_sum"] += (p - outcome) ** 2
+    # calibrated (reporting-only) Brier using fitted T on available pairs
+    fit = fit_probability_temperature(pairs) if len(pairs) >= 60 else {"ok": False, "T": 1.0}
+    T = fit.get("T", 1.0) if fit.get("ok") else 1.0
+    for p, outcome in pairs:
+        pc = apply_probability_calibration(p, T=T)
+        cal_brier_sum += (pc - outcome) ** 2
     out = {}
     for k, b in sorted(buckets.items(), key=lambda kv: int(kv[0])):
         out[k] = {"n": b["n"],
@@ -1308,8 +1595,11 @@ def calibration_brier_report(verdicts=None, resolutions=None):
                   "empirical_up": round(b["sum_o"] / b["n"], 4),
                   "brier": round(b["brier_sum"] / b["n"], 4)}
     return {"samples": n, "brier": round(brier_sum / n, 4) if n else None,
+            "calibrated_brier": round(cal_brier_sum / n, 4) if n else None,
+            "calibration_T": round(float(T), 3),
+            "calibration_fit": fit,
             "buckets": out,
-            "note": "Lower Brier is better (0 perfect, 0.25 coin-flip). Buckets compare predicted vs actual UP rate."}
+            "note": "Lower Brier is better (0 perfect, 0.25 coin-flip). Calibrated Brier uses temperature scaling + clipping for reporting only; trade decisions still use raw fair_up."}
 
 
 def walk_forward_backtest(window_n=60, step=20, min_train=40):
@@ -1656,8 +1946,13 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
             time_above_ptb_frac = sum(1 for v in win_vals if v >= ptb) / len(win_vals)
     except Exception:
         time_above_ptb_frac = None
+    # Probability calibration (reporting/scoring only; does NOT affect trade decisions).
+    _cal_T = float((learned or {}).get("calibration_T") or 1.0)
+    fair_up_cal = apply_probability_calibration(fair_up, T=_cal_T)
     debug.update({"sigma_used": sigma, "sigma_multiplier": sigma_mult,
                   "z": z, "fair_up": fair_up, "fair_up_raw": fair_up_raw,
+                  "fair_up_calibrated": round(float(fair_up_cal), 4),
+                  "calibration_T": round(_cal_T, 3),
                   "fair_bucket_n": fair_bucket_n, "fair_corrected": fair_applied,
                   "min_abs_diff": min_abs_diff, "edge_floor": edge_floor,
                   "target_profit_usd": target_usd,
@@ -1919,15 +2214,19 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                                 continue
                             if paid > 0.75:
                                 local_req = max(local_req, req + 0.10)
-            # Mid/late-window quality gate (data-backed): first_minute is strong (77.8%);
-            # weaker buckets are early_mid/mid_window/late_mid, especially non-continuation setups.
+            # Mid/late-window quality gate (data-backed): first_minute is strong;
+            # early_mid/late_mid are weaker buckets. Keep mid_window rules, but make
+            # early_mid/late_mid stricter: continuation-only unless very high confidence.
             h = horizon_bucket(remaining)
             setup = debug.get("setup_type")
             if h in ("early_mid", "mid_window", "late_mid"):
                 if setup in (None, "neutral", "unknown"):
                     local_req = max(local_req, req + 0.12)  # non-continuation needs stronger proof
                 if h == "early_mid":
-                    local_req = max(local_req, req + 0.05)
+                    local_req = max(local_req, req + 0.08)
+                    if setup != "continuation" and conf < 0.78:
+                        debug[f"skip_{side}"] = f"early-mid blocked: non-continuation setup ({setup}) needs very high conf (>=0.78)"
+                        continue
                 elif h == "mid_window":
                     local_req = max(local_req, req + 0.10)
                     if remaining is not None and remaining < 120 and conf < (local_req + 0.05):
@@ -1935,8 +2234,8 @@ def evaluate_window(start, market, bid, ask, candles, now, learned=None, market_
                         continue
                 elif h == "late_mid":
                     local_req = max(local_req, req + 0.18)
-                    if setup != "continuation":
-                        debug[f"skip_{side}"] = f"late-mid blocked: non-continuation setup ({setup})"
+                    if setup != "continuation" and conf < 0.80:
+                        debug[f"skip_{side}"] = f"late-mid blocked: non-continuation setup ({setup}) needs very high conf (>=0.80)"
                         continue
 
             # Whale-flow bias (public Binance spot/futures): factor into direction.
@@ -2551,6 +2850,27 @@ def compute_learned(profiles, verdicts=None, resolutions=None, paper_trades=None
 
     execution_learning = compute_execution_learning(orders or [])
 
+    # Probability calibration (temperature scaling) for Brier improvement.
+    # REPORTING ONLY: does not change trade decisions/gating.
+    cal_pairs = []
+    for v in (verdicts or []):
+        r = res.get(v.get("market_slug"))
+        fair = v.get("fair_up")
+        if not r or fair is None:
+            continue
+        ptb, settle = r
+        outcome = 1.0 if settle >= ptb - 1e-9 else 0.0
+        cal_pairs.append((float(fair), outcome))
+    cal_fit = fit_probability_temperature(cal_pairs) if len(cal_pairs) >= 60 else {"ok": False, "T": 1.0, "n": len(cal_pairs), "reason": "insufficient_samples"}
+    calibration_T = float(cal_fit.get("T") or 1.0) if cal_fit.get("ok") else 1.0
+    calibration["temperature_T"] = round(calibration_T, 3)
+    calibration["calibrated_brier"] = cal_fit.get("calibrated_brier")
+    calibration["raw_brier_fit"] = cal_fit.get("raw_brier")
+    calibration["brier_delta"] = cal_fit.get("delta")
+    calibration["walk_forward"] = cal_fit.get("walk_forward")
+    calibration["fit_n"] = cal_fit.get("n", len(cal_pairs))
+    calibration["reporting_only"] = True
+
     return {
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "profiles_windows": len(profiles or []),
@@ -2558,6 +2878,7 @@ def compute_learned(profiles, verdicts=None, resolutions=None, paper_trades=None
         "sigma_ratio_ema": round(ema, 4),
         "sigma_multiplier": round(clamp(ema, 0.7, 1.8), 4)
         if n_sig >= SIGMA_MIN_SAMPLES else 1.0,
+        "calibration_T": round(calibration_T, 3),
         "fair_buckets": out_buckets,
         "horizons": out_horizons,
         "trade_horizons": trade_horizons,
@@ -2664,13 +2985,9 @@ def required_confidence(remaining_s, learned, regime=None):
     when a horizon is unproven or underperforming.
     """
     learned = learned or {}
-    if CONFIDENCE_REQ_OVERRIDE is not None:
-        try:
-            v = float(CONFIDENCE_REQ_OVERRIDE)
-            if 0.0 <= v <= 1.0:
-                return round(v, 4)
-        except ValueError:
-            pass
+    _ov = effective_confidence_req_override()
+    if _ov is not None:
+        return _ov
     profiles = int(learned.get("profiles_windows") or 0)
     r = 150 if remaining_s is None else int(remaining_s)
     if r >= 210:      # first minute: learn-first, trade only on exceptional proof
@@ -2863,6 +3180,13 @@ def report():
         print(f"{strat}: n={len(rows)} wins={wins} ({wins/len(rows):.1%}) "
               f"net P&L (after {TAKER_FEE_REBATE_PCT*100:.0f}% rebate, {FEE_REBATE_MODE}) ${pnl:+.2f}  "
               f"gross-fee P&L ${sum(t['pnl_gross_fee'] for t in rows):+.2f}")
+    # forced vs normal breakdown
+    for label, rows in [("forced_best_window", [t for t in done if t.get("forced_best_window_trade")]),
+                        ("normal", [t for t in done if not t.get("forced_best_window_trade")])]:
+        if rows:
+            pnl = sum(t["pnl_net_of_rebate"] for t in rows)
+            wins = sum(1 for t in rows if t["outcome"] == "won")
+            print(f"  {label}: n={len(rows)} wins={wins} ({wins/len(rows):.1%}) net P&L ${pnl:+.2f}")
     if not done:
         print("No resolved paper trades yet — run the bot (dry) across windows first.")
     # Self-correction evidence (steady record, slow gated corrections)
@@ -2980,6 +3304,261 @@ def kill_switch_reason():
         return {"triggered": True, "reason": "; ".join(reasons), "metrics": m, "auto_halt": os.environ.get("KILL_SWITCH_AUTO_HALT", "1") == "1"}
     return {"triggered": False, "reason": None, "metrics": m, "auto_halt": os.environ.get("KILL_SWITCH_AUTO_HALT", "1") == "1"}
 
+# ---------------------------------------------------------------------------
+# Reliability pack: unified hard entry gate, ledger reconciliation,
+# clock-drift guard and a data-quality circuit breaker.
+# These only enforce rules the bot already relies on; they never loosen a
+# safety limit and fail OPEN on unknown telemetry (so a monitoring bug cannot
+# silently stop all trading), but fail CLOSED on a clear measured violation.
+# ---------------------------------------------------------------------------
+CLOCK_DRIFT_WARN_S = 5.0
+CLOCK_DRIFT_BLOCK_S = 20.0
+_CLOCK_CACHE = {"ts": 0.0, "data": None}
+_DATA_HEALTH = {"events": []}  # (epoch, ok) recent poll/data outcomes
+
+
+def clock_status(force=False):
+    """Compare local UTC clock to the Polymarket gateway HTTP Date header."""
+    now = time.time()
+    cached = _CLOCK_CACHE.get("data")
+    if not force and cached and now - _CLOCK_CACHE.get("ts", 0) < 60:
+        return cached
+    remote = None
+    drift = None
+    try:
+        req = urllib.request.Request(GATEWAY + "/", headers={"User-Agent": "btc5m-clock/1.0"})
+        try:
+            resp = urllib.request.urlopen(req, timeout=5)
+            date_hdr = resp.headers.get("Date")
+            resp.close()
+        except urllib.error.HTTPError as e:  # 4xx/5xx still carries a Date header
+            date_hdr = e.headers.get("Date") if e.headers else None
+        if date_hdr:
+            import email.utils as _eu
+            remote = _eu.parsedate_to_datetime(date_hdr).timestamp()
+            drift = now - remote
+    except Exception:
+        drift = None
+    data = {
+        "local_epoch": int(now),
+        "remote_epoch": int(remote) if remote else None,
+        "drift_s": round(drift, 1) if isinstance(drift, (int, float)) else None,
+        "ok": isinstance(drift, (int, float)),
+        "warn_threshold_s": CLOCK_DRIFT_WARN_S,
+        "block_threshold_s": CLOCK_DRIFT_BLOCK_S,
+        "level": ("block" if isinstance(drift, (int, float)) and abs(drift) > CLOCK_DRIFT_BLOCK_S
+                  else "warn" if isinstance(drift, (int, float)) and abs(drift) > CLOCK_DRIFT_WARN_S
+                  else "ok"),
+    }
+    _CLOCK_CACHE.update(ts=now, data=data)
+    return data
+
+
+def record_data_result(ok):
+    try:
+        ev = _DATA_HEALTH["events"]
+        ev.append((time.time(), bool(ok)))
+        cutoff = time.time() - 180
+        _DATA_HEALTH["events"] = [e for e in ev if e[0] >= cutoff][-60:]
+    except Exception:
+        pass
+
+
+def data_quality_status():
+    ev = _DATA_HEALTH["events"]
+    now = time.time()
+    recent = [e for e in ev if now - e[0] <= 120]
+    errors = sum(1 for _, ok in recent if not ok)
+    consecutive = 0
+    for _, ok in reversed(ev):
+        if ok:
+            break
+        consecutive += 1
+    last5_ok = any(ok for _, ok in recent[-5:])
+    circuit_open = (
+        consecutive >= 8
+        or (len(recent) >= 8 and errors / len(recent) >= 0.8 and not last5_ok)
+    )
+    return {
+        "circuit_open": bool(circuit_open),
+        "recent_events": len(recent),
+        "recent_errors": errors,
+        "consecutive_errors": consecutive,
+    }
+
+
+def data_circuit_open():
+    try:
+        return bool(data_quality_status()["circuit_open"])
+    except Exception:
+        return False
+
+
+def hard_entry_gate(*, window_start, side, paid_price, fair_up, remaining_s,
+                    already_traded_window=False, trades_this_window=0,
+                    gross_stake=None, source="signal"):
+    """Single non-bypassable final safety check for EVERY entry path.
+
+    Returns (ok: bool, reasons: list[str]). Strategy-level confidence/edge
+    gates remain upstream; this only enforces immutable structural limits.
+    """
+    reasons = []
+    try:
+        if already_traded_window or int(trades_this_window or 0) >= TRADES_PER_5MIN_WINDOW:
+            reasons.append("one_trade_per_window_limit")
+        r = remaining_s
+        if not isinstance(r, (int, float)) or not (TRADE_REMAINING_MIN <= r <= TRADE_REMAINING_MAX):
+            reasons.append(f"outside_entry_time_window(rem={r})")
+        if side not in ("YES", "NO"):
+            reasons.append("invalid_side")
+        if not isinstance(paid_price, (int, float)) or not (0.01 < paid_price < 0.99):
+            reasons.append("invalid_price")
+        if isinstance(fair_up, (int, float)):
+            if side == "YES" and fair_up <= 0.45:
+                reasons.append("opposite_side_clear_DOWN_lean")
+            if side == "NO" and fair_up >= 0.55:
+                reasons.append("opposite_side_clear_UP_lean")
+        if isinstance(gross_stake, (int, float)) and gross_stake > MAX_STAKE_PER_WINDOW + 0.05:
+            reasons.append(f"stake_cap_exceeded({gross_stake:.2f}>{MAX_STAKE_PER_WINDOW:.2f})")
+        try:
+            if STOP_FILE.exists():
+                reasons.append("stop_file_present")
+            ks = kill_switch_reason()
+            if ks.get("triggered"):
+                reasons.append("kill_switch_triggered")
+        except Exception:
+            pass
+        if data_circuit_open():
+            reasons.append("data_quality_circuit_open")
+        try:
+            cs = clock_status()
+            if cs.get("level") == "block":
+                reasons.append(f"clock_drift_{cs.get('drift_s')}s")
+        except Exception:
+            pass
+    except Exception:
+        # A bug in the guard must not be fail-open for a clearly broken call,
+        # but also must not crash the loop. Treat unexpected guard error as
+        # blocked (safe); the loop logs it.
+        reasons.append("gate_internal_error")
+    return (len(reasons) == 0, reasons)
+
+
+def integrity_report():
+    """Read-only ledger reconciliation. Never raises; returns a structured report."""
+    report = {
+        "ok": True,
+        "checked_at": int(time.time()),
+        "trades": 0, "resolutions": 0,
+        "duplicate_windows": [], "stake_violations": [],
+        "missing_core_fields": 0, "corrupt_lines": 0,
+        "unresolved_old_windows": [],
+        "settled": 0, "wins": 0, "win_rate": None, "realized_pnl": 0.0,
+        "warnings": [], "errors": [],
+        "clock": None, "data_quality": None,
+    }
+    try:
+        tp = LOG_DIR / "paper_trades.jsonl"
+        rp = LOG_DIR / "resolutions.jsonl"
+        trades, corrupt_t = [], 0
+        if tp.exists():
+            for line in tp.read_text().splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    trades.append(json.loads(line))
+                except Exception:
+                    corrupt_t += 1
+        resolutions, corrupt_r = [], 0
+        if rp.exists():
+            for line in rp.read_text().splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    resolutions.append(json.loads(line))
+                except Exception:
+                    corrupt_r += 1
+        report["corrupt_lines"] = corrupt_t + corrupt_r
+        if corrupt_t or corrupt_r:
+            report["errors"].append(f"corrupt jsonl lines: trades={corrupt_t} resolutions={corrupt_r}")
+
+        report["trades"] = len(trades)
+        report["resolutions"] = len(resolutions)
+
+        by_slug = {}
+        missing_fields = 0
+        for t in trades:
+            slug = t.get("market_slug")
+            by_slug.setdefault(slug, 0)
+            by_slug[slug] += 1
+            if not t.get("side") or t.get("paid_price") is None or not t.get("window_start"):
+                missing_fields += 1
+        report["missing_core_fields"] = missing_fields
+        report["duplicate_windows"] = [{"market_slug": s, "trades": n}
+                                      for s, n in by_slug.items() if s and n > TRADES_PER_5MIN_WINDOW]
+
+        cap = MAX_STAKE_PER_WINDOW + 0.05
+        report["stake_violations"] = [
+            {"market_slug": t.get("market_slug"), "gross_stake": t.get("gross_stake")}
+            for t in trades
+            if isinstance(t.get("gross_stake"), (int, float)) and t["gross_stake"] > cap
+        ][:20]
+
+        res_map = {}
+        res_slugs = set()
+        for r in resolutions:
+            slug = r.get("market_slug") if isinstance(r, dict) else None
+            if not slug:
+                continue
+            res_slugs.add(slug)
+            res_map[slug] = (r.get("priceToBeat"), r.get("settlementPrice"))
+
+        now = time.time()
+        old_unresolved = []
+        for t in trades:
+            slug = t.get("market_slug")
+            ws = t.get("window_start") or 0
+            if slug and slug not in res_slugs and isinstance(ws, (int, float)) and now - ws > 1200:
+                old_unresolved.append(slug)
+        report["unresolved_old_windows"] = sorted(set(old_unresolved))
+
+        try:
+            settled = settle_paper_trades(trades, res_map)
+            done = [t for t in settled if t.get("outcome") in ("won", "lost")]
+            wins = sum(1 for t in done if t.get("outcome") == "won")
+            pnl = sum(float(t.get("pnl_net_of_rebate") or 0.0) for t in done)
+            report["settled"] = len(done)
+            report["wins"] = wins
+            report["win_rate"] = round(wins / len(done), 4) if done else None
+            report["realized_pnl"] = round(pnl, 4)
+        except Exception as e:
+            report["warnings"].append(f"settle recompute skipped: {type(e).__name__}")
+
+        if report["duplicate_windows"]:
+            report["errors"].append(f"{len(report['duplicate_windows'])} windows have >1 trade")
+        if report["stake_violations"]:
+            report["errors"].append(f"{len(report['stake_violations'])} trades exceed ${MAX_STAKE_PER_WINDOW:.2f} cap")
+        if missing_fields:
+            report["errors"].append(f"{missing_fields} trades missing core fields")
+        if report["unresolved_old_windows"]:
+            report["warnings"].append(f"{len(report['unresolved_old_windows'])} old trade window(s) missing resolution")
+
+        report["clock"] = clock_status()
+        report["data_quality"] = data_quality_status()
+        if report["clock"] and report["clock"].get("level") == "block":
+            report["errors"].append("device clock drift exceeds block threshold")
+        if report["data_quality"] and report["data_quality"].get("circuit_open"):
+            report["warnings"].append("data-quality circuit open")
+
+        report["ok"] = len(report["errors"]) == 0
+    except Exception as e:
+        report["ok"] = False
+        report["errors"].append(f"integrity check failed: {type(e).__name__}: {e}")
+    return report
+
+
 def run_loop(max_windows=None):
     global trades_this_window, trades_window_start
     LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -2988,6 +3567,7 @@ def run_loop(max_windows=None):
         (BASE / "logs" / "bot.pid").write_text(str(os.getpid()))
     except Exception:
         pass
+    _start_heartbeat()
     seen = {(t["strategy"], t["market_slug"])
             for t in _load_jsonl(LOG_DIR / "paper_trades.jsonl")}
     a_trades = {t["market_slug"]: t for t in _load_jsonl(LOG_DIR / "paper_trades.jsonl")
@@ -3065,7 +3645,7 @@ def run_loop(max_windows=None):
                                                  learned=learned, market_context=mctx, available_usd=avail)
                 debug["available_balance_usd"] = avail
                 # Whale/flow watch (public BTC spot trades) - informational alert for the bot.
-                if now - last_whale >= 15:
+                if now - last_whale >= 30:  # perf: reduce heat; info-only
                     try:
                         wtr = fetch_binance_trades(limit=200)
                         whale_flow = whale_flow_summary(wtr)
@@ -3128,6 +3708,17 @@ def run_loop(max_windows=None):
                     # Enforce exactly 1 trade per 5-minute window (hard cap).
                     if start in traded_windows:
                         continue
+                    _gok, _gwhy = hard_entry_gate(
+                        window_start=start, side=sig.get("side"),
+                        paid_price=sig.get("paid_price"),
+                        fair_up=debug.get("fair_up"),
+                        remaining_s=debug.get("remaining_s"),
+                        already_traded_window=(start in traded_windows),
+                        trades_this_window=trades_this_window,
+                        gross_stake=sig.get("gross_stake"), source="signal")
+                    if not _gok:
+                        print(f"ENTRY-BLOCKED {sig.get('strategy')} {sig.get('side')} :: {';'.join(_gwhy)}", flush=True)
+                        continue
                     trade = {**sig, "market_slug": market["slug"],
                              "window_start": start,
                              "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
@@ -3170,10 +3761,80 @@ def run_loop(max_windows=None):
                             learned = refresh_learned_state(save=True)
                         except Exception:
                             pass
+                # FORCE BEST-ENTRY FALLBACK (paper): if no trade was taken, wait through
+                # the window for the best setup, then take the highest-confidence
+                # model-aligned trade near the end of the window (1 per 5-min window).
+                # No opposite-side/reversal-chasing entries.
+                rem = debug.get("remaining_s", 999)
+                a_trade = a_trades.get(market["slug"])
+                if (a_trade is None and start not in traded_windows and
+                        debug.get("priceToBeat") is not None and 12 <= (rem or 0) <= 45):
+                    fair_up = debug.get("fair_up")
+                    conf = float(debug.get("confidence") or 0.0)
+                    req = float(debug.get("confidence_required") or 1.0)
+                    # choose model-aligned side (highest confidence / fair)
+                    if isinstance(fair_up, (int,float)):
+                        side = "YES" if fair_up >= 0.5 else "NO"
+                        fair = fair_up if side == "YES" else (1.0 - fair_up)
+                        paid = ask if side == "YES" else ((1.0 - bid) if isinstance(bid,(int,float)) else None)
+                        model_up = fair_up >= 0.55
+                        model_down = fair_up <= 0.45
+                        opposite_side = (side == "YES" and model_down) or (side == "NO" and model_up)
+                        if (not opposite_side) and isinstance(paid,(int,float)) and 0.01 < paid < 0.99:
+                            edge = fair - paid
+                            # allow fallback: wait for window, then take best model-aligned side
+                            min_conf = 0.0
+                            if conf >= min_conf and edge > -0.10:
+                                theta = float(market.get("feeCoefficient") or TAKER_THETA_DEFAULT)
+                                avail = get_live_available_balance_usd_cached()
+                                planned_stake = min(MAX_STAKE_PER_WINDOW, A_MAX_STAKE_USD)
+                                if avail is not None:
+                                    planned_stake = min(planned_stake, max(0.0, float(avail)-0.05))
+                                _gok, _gwhy = hard_entry_gate(
+                                    window_start=start, side=side, paid_price=paid,
+                                    fair_up=fair_up, remaining_s=rem,
+                                    already_traded_window=(start in traded_windows),
+                                    trades_this_window=trades_this_window,
+                                    gross_stake=planned_stake, source="forced_best")
+                                if not _gok:
+                                    print(f"FORCED-ENTRY-BLOCKED {side} :: {';'.join(_gwhy)}", flush=True)
+                                sized = size_for_fixed_stake(paid, theta, planned_stake) if _gok else None
+                                if sized:
+                                    contracts, stake, _net = sized
+                                    trade = {
+                                        "strategy": "A_projection", "side": side,
+                                        "paid_price": paid, "fair_prob": fair, "edge": edge,
+                                        "contracts": contracts, "gross_stake": stake,
+                                        "theta_gross": theta, "target_profit_usd": None,
+                                        "planned_stake_usd": round(planned_stake, 2),
+                                        "confidence": conf, "confidence_required": req,
+                                        "horizon": horizon_bucket(rem),
+                                        "remaining_s": rem,
+                                        "market_risk": debug.get("market_risk"),
+                                        "setup_type": debug.get("setup_type"),
+                                        "forced_learning_trade": False,
+                                        "forced_best_window_trade": True,
+                                        "market_slug": market["slug"],
+                                        "window_start": start,
+                                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                                        "bid": bid, "ask": ask,
+                                        "spread": round((ask-bid), 4) if (isinstance(bid,(int,float)) and isinstance(ask,(int,float))) else None,
+                                        "fair_up": debug.get("fair_up"),
+                                        "model_lean": ("UP" if fair_up >= 0.55 else ("DOWN" if fair_up <= 0.45 else "NEUTRAL")),
+                                        "ptb": debug.get("priceToBeat"),
+                                        "diff_at_entry": debug.get("diff_vs_series_pre"),
+                                        "whale_bias": debug.get("whale_bias")}
+                                    _append_jsonl(LOG_DIR / "paper_trades.jsonl", trade)
+                                    traded_windows.add(start)
+                                    trades_this_window = 1
+                                    trades_window_start = start
+                                    a_trades[market["slug"]] = trade
+                                    print(f"PAPER-FORCED-BEST A_projection {side} paid={paid:.2f} fair={fair:.2f} conf={conf:.3f} rem={rem}s stake=${stake:.2f}", flush=True)
+
                 # Record verdict: when a confident A trade exists, or at window close.
                 rem = debug.get("remaining_s", 999)
+                a_trade = a_trades.get(market["slug"])
                 if market["slug"] not in verdicts_done and debug.get("priceToBeat") is not None:
-                    a_trade = a_trades.get(market["slug"])
                     a_signal = next((s for s in signals if s["strategy"] == "A_projection"), None)
                     should_write = a_trade is not None or a_signal is not None or (0 < rem <= 15)
                     if should_write:
@@ -3241,7 +3902,9 @@ def run_loop(max_windows=None):
                         pass  # profile/calibration best-effort; resolution saved
                 except Exception:
                     pass
+            record_data_result(True)
         except Exception as e:  # keep the paper loop alive; never retry orders here
+            record_data_result(False)
             print(f"poll error (continuing): {type(e).__name__}: {e}", file=sys.stderr)
         # Poll faster inside the trade/verdict zone (BBO can lag; 2s > 5s there)
         _rem = (window_start() + 300) - int(time.time())
