@@ -11,8 +11,10 @@ android {
         applicationId "com.waan.standalone"
         minSdk 24
         targetSdk 34
-        versionCode (project.findProperty("WAAN_VERSION_CODE") ?: "5").toInteger()
-        versionName (project.findProperty("WAAN_VERSION_NAME") ?: "1.0.5")
+        def vCode = (project.findProperty("WAAN_VERSION_CODE") ?: "5").toString()
+        def vName = (project.findProperty("WAAN_VERSION_NAME") ?: "1.0.5").toString()
+        versionCode vCode.toInteger()
+        versionName vName
         ndk {
             abiFilters "arm64-v8a"
         }
