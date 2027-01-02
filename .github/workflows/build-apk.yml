@@ -34,8 +34,10 @@ jobs:
           ANDROID_DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
         run: |
           mkdir -p ~/.android
-          python3 -c "import os,base64,pathlib; pathlib.Path(os.path.expanduser('~/.android/debug.keystore')).write_bytes(base64.b64decode(os.environ['ANDROID_DEBUG_KEYSTORE_B64']))"
-          keytool -list -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey 2>&1 | grep "SHA256" | head -1
+          python3 -c "import os,base64,pathlib; p=pathlib.Path(os.path.expanduser('~/.android/debug.keystore')); p.write_bytes(base64.b64decode(os.environ['ANDROID_DEBUG_KEYSTORE_B64'])); print('keystore_bytes=',p.stat().st_size)"
+          FP=$(keytool -list -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey 2>&1 | grep "SHA256:" | head -1 | tr -d ' ')
+          echo "$FP"
+          echo "$FP" | grep -q "55:9E:FE:5F:C3:6C:E1:1E:47:EA:0B:E2:E8:44:9B:33:49:D3:9F:DB:34:4B:2D:CD:7F:91:55:78:05:67:47:81"
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
