@@ -3559,6 +3559,220 @@ def integrity_report():
     return report
 
 
+
+def execution_audit_report(trades=None, orders=None):
+    """Paper/live execution parity & safety audit.
+
+    - Safety: duplicate window, stake cap, opposite-side/late entry (when data present)
+    - Execution gap: requested vs fill/blocked, fill rate, latency proxy
+    - PnL gap: paper-expected vs realized (settled trades)
+    """
+    trades = _load_jsonl(LOG_DIR / "paper_trades.jsonl") if trades is None else trades
+    orders = _load_jsonl(LOG_DIR / "orders.jsonl") if orders is None else orders
+    resolutions = {r["market_slug"]: r for r in _load_jsonl(LOG_DIR / "resolutions.jsonl") if r.get("market_slug")}
+    issues = []
+    warnings = []
+    seen_trade_windows = set()
+    seen_order_windows = set()
+    dup_trade_windows = []
+    dup_order_windows = []
+    late_entries = []
+    opposite_side = []
+    stake_breaches = []
+    for t in trades:
+        ws = t.get("window_start")
+        slug = t.get("market_slug")
+        side = (t.get("side") or "").upper()
+        paid = t.get("paid_price")
+        contracts = t.get("contracts")
+        if ws in seen_trade_windows:
+            dup_trade_windows.append(ws)
+        else:
+            seen_trade_windows.add(ws)
+        try:
+            stake = float(paid) * float(contracts)
+            if stake > float(MAX_STAKE_PER_WINDOW) + 0.02:
+                stake_breaches.append({"window_start": ws, "stake": round(stake, 4), "slug": slug})
+        except Exception:
+            pass
+        rem = t.get("remaining_s")
+        try:
+            if rem is not None and float(rem) < 10:
+                late_entries.append({"window_start": ws, "remaining_s": rem, "slug": slug})
+        except Exception:
+            pass
+        fair_up = t.get("fair_up_at_entry")
+        try:
+            if fair_up is not None:
+                fu = float(fair_up)
+                if side == "YES" and fu <= 0.45:
+                    opposite_side.append({"window_start": ws, "side": side, "fair_up": fu, "slug": slug})
+                if side == "NO" and fu >= 0.55:
+                    opposite_side.append({"window_start": ws, "side": side, "fair_up": fu, "slug": slug})
+        except Exception:
+            pass
+    for o in orders:
+        ws = o.get("window_start")
+        if ws is None:
+            continue
+        if ws in seen_order_windows:
+            dup_order_windows.append(ws)
+        else:
+            seen_order_windows.add(ws)
+
+    live_orders = [o for o in orders if not o.get("dry", True)]
+    dry_orders = [o for o in orders if o.get("dry", True)]
+    blocked = [o for o in orders if o.get("blocked")]
+    fills = []
+    for o in live_orders:
+        requested = o.get("paid_price") or o.get("limit_price")
+        filled = o.get("avg_fill_price") or o.get("filled_price") or o.get("price")
+        qty_req = o.get("contracts") or o.get("quantity")
+        qty_fill = o.get("filled_contracts") or o.get("filled_quantity")
+        st = str(o.get("order_state") or o.get("state") or "").lower()
+        is_filled = bool(o.get("filled")) or st in ("filled", "matched", "executed", "complete", "completed")
+        latency_s = None
+        try:
+            t0 = o.get("ts")
+            t1 = o.get("filled_at") or o.get("updated_at")
+            if t0 and t1:
+                dt0 = datetime.strptime(str(t0)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+                dt1 = datetime.strptime(str(t1)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+                latency_s = (dt1 - dt0).total_seconds()
+        except Exception:
+            latency_s = None
+        fills.append({
+            "window_start": o.get("window_start"),
+            "side": o.get("side"),
+            "requested_price": requested,
+            "filled_price": filled,
+            "requested_qty": qty_req,
+            "filled_qty": qty_fill,
+            "filled": is_filled,
+            "state": o.get("order_state") or o.get("state"),
+            "latency_s": latency_s,
+            "blocked": o.get("blocked"),
+        })
+    fill_rate = (sum(1 for f in fills if f.get("filled")) / len(fills)) if fills else None
+    slippages = []
+    for f in fills:
+        try:
+            if f.get("requested_price") is not None and f.get("filled_price") is not None:
+                slippages.append(float(f["filled_price"]) - float(f["requested_price"]))
+        except Exception:
+            pass
+    avg_slippage = (sum(slippages) / len(slippages)) if slippages else None
+
+    pnl_gap = []
+    for t in trades:
+        r = resolutions.get(t.get("market_slug"))
+        if not r:
+            continue
+        ptb, settle = r.get("priceToBeat"), r.get("settlementPrice")
+        if ptb is None or settle is None:
+            continue
+        side = (t.get("side") or "").upper()
+        outcome_up = float(settle) >= float(ptb) - 1e-9
+        won = (side == "YES" and outcome_up) or (side == "NO" and not outcome_up)
+        paid = float(t.get("paid_price") or 0)
+        contracts = float(t.get("contracts") or 0)
+        expected = contracts * (1.0 - paid) if won else -contracts * paid
+        actual = t.get("realized_pnl")
+        if actual is not None:
+            try:
+                pnl_gap.append(float(actual) - float(expected))
+            except Exception:
+                pass
+    avg_pnl_gap = (sum(pnl_gap) / len(pnl_gap)) if pnl_gap else None
+
+    if dup_trade_windows:
+        issues.append(f"duplicate_trade_windows={sorted(set(dup_trade_windows))[:5]}")
+    if dup_order_windows:
+        warnings.append(f"duplicate_order_window_attempts={sorted(set(dup_order_windows))[:5]}")
+    if stake_breaches:
+        issues.append(f"stake_cap_breaches={len(stake_breaches)}")
+    if late_entries:
+        issues.append(f"late_entries={len(late_entries)}")
+    if opposite_side:
+        issues.append(f"opposite_side_entries={len(opposite_side)}")
+    if live_orders and fill_rate is not None and fill_rate < 0.8:
+        warnings.append(f"low_live_fill_rate={fill_rate:.2%}")
+    if avg_slippage is not None and abs(avg_slippage) > 0.02:
+        warnings.append(f"avg_slippage={avg_slippage:+.4f}")
+
+    return {
+        "ok": len(issues) == 0,
+        "issues": issues[:12],
+        "warnings": warnings[:12],
+        "safety": {
+            "duplicate_trade_windows": sorted(set(dup_trade_windows)),
+            "duplicate_order_window_attempts": sorted(set(dup_order_windows))[:10],
+            "stake_cap_breaches": stake_breaches[:10],
+            "late_entries": late_entries[:10],
+            "opposite_side_entries": opposite_side[:10],
+        },
+        "execution": {
+            "orders_total": len(orders),
+            "dry_orders": len(dry_orders),
+            "live_orders": len(live_orders),
+            "blocked_orders": len(blocked),
+            "live_fill_rate": round(fill_rate, 4) if fill_rate is not None else None,
+            "avg_slippage": round(avg_slippage, 5) if avg_slippage is not None else None,
+            "recent_live": fills[-10:],
+        },
+        "pnl_gap": {
+            "samples": len(pnl_gap),
+            "avg_actual_minus_expected": round(avg_pnl_gap, 5) if avg_pnl_gap is not None else None,
+            "note": "0 means realized matched expected formula; non-zero indicates fee/fill/settlement differences.",
+        },
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def live_readiness_report():
+    """Preflight checklist for going live (no secrets exposed)."""
+    checks = []
+    def add(name, ok, detail, level="info"):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail, "level": level})
+
+    live = os.environ.get("POLYMARKET_LIVE_TRADING") == "1"
+    has_key = bool(os.environ.get("POLYMARKET_KEY_ID"))
+    has_secret = bool(os.environ.get("POLYMARKET_SECRET_KEY"))
+    micro_trades = int(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_TRADES", "1"))
+    micro_stake = float(os.environ.get("POLYMARKET_MICRO_LIVE_MAX_STAKE_USD", "4"))
+    kill = kill_switch_reason()
+    integ = integrity_report()
+    ex = execution_audit_report()
+    clock = clock_status()
+    dq = data_quality_status()
+
+    add("paper_mode" if not live else "live_mode_enabled", not live,
+        "POLYMARKET_LIVE_TRADING=0 (paper)" if not live else "POLYMARKET_LIVE_TRADING=1 (REAL orders enabled)", "warn" if live else "ok")
+    add("api_key_id_present", has_key, "POLYMARKET_KEY_ID set" if has_key else "POLYMARKET_KEY_ID missing")
+    add("api_secret_present", has_secret, "POLYMARKET_SECRET_KEY set" if has_secret else "POLYMARKET_SECRET_KEY missing")
+    add("micro_live_max_trades_safe", micro_trades <= 1, f"POLYMARKET_MICRO_LIVE_MAX_TRADES={micro_trades} (recommended 1 for first live test)", "ok" if micro_trades <= 1 else "warn")
+    add("micro_live_max_stake_safe", micro_stake <= 1.0 + 1e-9, f"POLYMARKET_MICRO_LIVE_MAX_STAKE_USD={micro_stake} (recommended <= 1.00)", "ok" if micro_stake <= 1.0 + 1e-9 else "warn")
+    add("stake_cap_1usd", float(MAX_STAKE_PER_WINDOW) <= 1.0 + 1e-9, f"MAX_STAKE_PER_WINDOW={MAX_STAKE_PER_WINDOW}")
+    add("kill_switch_clear", not kill.get("triggered"), f"kill_switch={kill.get('reason')}" if kill.get("triggered") else "no kill switch")
+    add("integrity_ok", integ.get("ok"), f"integrity ok trades={integ.get('trades')}" if integ.get("ok") else f"integrity issues: {integ.get('errors')}")
+    add("execution_audit_ok", ex.get("ok"), "no execution safety issues" if ex.get("ok") else f"issues: {ex.get('issues')}")
+    add("clock_ok", not clock.get("drifted"), f"clock drift_s={clock.get('drift_s')}" + (f" ({clock.get('reason')})" if clock.get("reason") else ""))
+    add("data_quality_ok", not dq.get("circuit_open"), f"data circuit_open={dq.get('circuit_open')} errors={dq.get('consecutive_errors')}")
+
+    blocking = [c for c in checks if not c["ok"] and c["name"] in ("kill_switch_clear","integrity_ok","execution_audit_ok","stake_cap_1usd")]
+    ready_for_micro_live = (not live) and has_key and has_secret and len(blocking) == 0 and micro_trades <= 1 and micro_stake <= 1.0 + 1e-9
+    return {
+        "ok": len(blocking) == 0,
+        "ready_for_micro_live": ready_for_micro_live,
+        "mode": "live" if live else "paper",
+        "blocking": [c["name"] for c in blocking],
+        "checks": checks,
+        "execution_audit": ex,
+        "integrity": {"ok": integ.get("ok"), "warnings": integ.get("warnings", [])[:5], "trades": integ.get("trades")},
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "note": "Readiness report does not place orders. For first real test: keep caps at 1 trade / $1, verify one clean fill, then scale slowly.",
+    }
+
 def run_loop(max_windows=None):
     global trades_this_window, trades_window_start
     LOG_DIR.mkdir(parents=True, exist_ok=True)

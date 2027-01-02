@@ -1089,7 +1089,9 @@ class Handler(SimpleHTTPRequestHandler):
                                "data_coverage": data_coverage(),
                                "whales": whale_watch(),
                                "deployment": bot.deployment_status(),
-                               "integrity": bot.integrity_report()})
+                               "integrity": bot.integrity_report(),
+                               "live_readiness": bot.live_readiness_report(),
+                               "execution_audit": bot.execution_audit_report()})
         if path == "/api/integrity":
             _mark_client_seen()
             return self._json(bot.integrity_report())
@@ -1105,6 +1107,12 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(check_for_update())
             except Exception as e:
                 return self._json({"ok": False, "error": str(e), "current_version": APP_VERSION, "repo": GITHUB_REPO}, 200)
+        if path == "/api/live_readiness":
+            _mark_client_seen()
+            return self._json(bot.live_readiness_report())
+        if path == "/api/execution_audit":
+            _mark_client_seen()
+            return self._json(bot.execution_audit_report())
         if path in ("/", ""):
             self.path = "/index.html"
         return super().do_GET()
