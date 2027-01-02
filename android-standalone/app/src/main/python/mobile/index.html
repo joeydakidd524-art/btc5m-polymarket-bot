@@ -171,6 +171,8 @@
   </div>
 </header>
 <p class="reorder-hint">Tip: press and hold a section, then drag to move it up or down.</p>
+<div id="updateBar" style="display:none;margin:0 14px 10px;padding:10px 12px;border-radius:12px;background:#101b2a;border:1px solid #29405f;color:#dce8ff;font-size:12px;line-height:1.45"></div>
+<div id="versionLine" class="note" style="margin:-4px 14px 10px;text-align:center;font-size:10px;opacity:.8"></div>
 
 <div class="card swipe-shell" data-section-id="live-whales">
   <div class="swipe-tabs">
@@ -1422,6 +1424,70 @@ async function toggleAutofix(){
 }
 document.addEventListener("click", (e)=>{ if (e.target && e.target.id === "autofixBtn") toggleAutofix(); });
 
+async function checkForUpdate(manual){
+  const line = $("versionLine");
+  const bar = $("updateBar");
+  try{
+    const r = await fetch("/api/update_check", {cache:"no-store"});
+    const u = await r.json();
+    const cur = (u && u.current_version) || window.__appVersion || "?";
+    window.__appVersion = cur;
+    if (line) line.textContent = "WAAN v" + cur + (u && u.latest_version ? " · latest v" + u.latest_version : "");
+    if (!u || !u.ok){
+      if (manual && bar){ bar.style.display="block"; bar.innerHTML = "<b>Update check failed.</b> <span class='note'>" + String(u && u.error || "unknown error") + "</span>"; }
+      return;
+    }
+    if (u.update_available){
+      if (bar){
+        bar.style.display = "block";
+        bar.innerHTML = "<div style='display:flex;justify-content:space-between;gap:10px;align-items:flex-start;flex-wrap:wrap'>"
+          + "<div style='min-width:0;flex:1'><b style='color:#7dd3fc'>Update available:</b> v" + u.latest_version + " <span class='note'>(current v" + u.current_version + ")</span>"
+          + (u.notes ? "<div class='note' style='margin-top:4px;white-space:pre-wrap'>" + String(u.notes).slice(0,180) + "</div>" : "")
+          + "</div>"
+          + "<div style='display:flex;gap:8px;flex-wrap:wrap'>"
+          + "<button id='btnDoUpdate' type='button' style='padding:8px 10px;border-radius:10px;border:1px solid #2a6a45;background:#122018;color:#9be7b0;font-weight:700;font-size:12px'>Download & install</button>"
+          + (u.release_url ? "<a href='" + u.release_url + "' target='_blank' rel='noopener' style='padding:8px 10px;border-radius:10px;border:1px solid #2d3748;background:#121821;color:#c7d2e3;font-size:12px;text-decoration:none'>Release page</a>" : "")
+          + "</div></div><div id='updateStatus' class='note' style='margin-top:8px'></div>";
+        const btn = $("btnDoUpdate");
+        if (btn) btn.onclick = doUpdateDownload;
+      }
+    } else {
+      if (bar){ bar.style.display = manual ? "block" : "none"; bar.innerHTML = manual ? "<b style='color:#9be7b0'>Up to date.</b> <span class='note'>v" + u.current_version + "</span>" : ""; }
+    }
+  }catch(e){
+    if (manual && bar){ bar.style.display="block"; bar.innerHTML = "<b>Update check failed.</b> <span class='note'>" + String(e && e.message || e) + "</span>"; }
+    if (line && window.__appVersion) line.textContent = "WAAN v" + window.__appVersion;
+  }
+}
+
+async function doUpdateDownload(){
+  const st = $("updateStatus");
+  const btn = $("btnDoUpdate");
+  if (btn) { btn.disabled = true; btn.textContent = "Downloading…"; }
+  if (st) st.textContent = "Downloading update APK…";
+  try{
+    const r = await fetch("/api/update_download", {method:"POST"});
+    const d = await r.json();
+    if (!d || !d.ok){
+      if (st) st.textContent = "Update failed: " + String(d && (d.error || (d.update && d.update.error)) || "unknown error");
+      if (btn) { btn.disabled = false; btn.textContent = "Download & install"; }
+      return;
+    }
+    if (st) st.textContent = "Downloaded: " + d.apk_path + " — launching installer…";
+    if (window.WaanUpdate && typeof window.WaanUpdate.installApk === "function"){
+      const res = window.WaanUpdate.installApk(d.apk_path);
+      if (st) st.textContent += " (" + res + ")";
+      if (res !== "ok" && btn) { btn.disabled = false; btn.textContent = "Retry install"; }
+    } else {
+      if (st) st.innerHTML = "Downloaded to <b>" + d.apk_path + "</b>. Open Downloads and tap WAAN-update.apk to install.";
+      if (btn) { btn.disabled = false; btn.textContent = "Download again"; }
+    }
+  }catch(e){
+    if (st) st.textContent = "Update failed: " + String(e && e.message || e);
+    if (btn) { btn.disabled = false; btn.textContent = "Download & install"; }
+  }
+}
+
 function refresh(force=false){
   lastRefreshAt = Date.now();
   if (inflight){
@@ -1788,6 +1854,8 @@ initSectionReorder();
 // whale watch UI removed
 connectStream();
 refresh(false);
+setTimeout(()=>checkForUpdate(false), 2500);
+
 </script>
 </body>
 </html>

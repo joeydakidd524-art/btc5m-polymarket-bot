@@ -57,6 +57,83 @@ except Exception:
     pass
 
 PORT = int(os.environ.get("PORT", os.environ.get("BOT_APP_PORT", "8765")))
+APP_VERSION = os.environ.get("WAAN_APP_VERSION", "1.0.5")
+GITHUB_REPO = os.environ.get("WAAN_UPDATE_REPO", "joeydakidd524-art/btc5m-polymarket-bot")
+UPDATE_ASSET_NAME = os.environ.get("WAAN_UPDATE_ASSET", "WAAN-all-in-one.apk")
+
+
+def _version_tuple(v):
+    parts = []
+    for x in str(v or "").strip().lstrip("v").split("."):
+        try:
+            parts.append(int(x))
+        except Exception:
+            parts.append(0)
+    return tuple(parts or [0])
+
+
+def check_for_update():
+    """Check GitHub latest release for a newer WAAN APK (public repo, no token)."""
+    api = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    req = urllib.request.Request(api, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"WAAN/{APP_VERSION}",
+    })
+    with urllib.request.urlopen(req, timeout=10) as r:
+        rel = json.loads(r.read().decode("utf-8", errors="replace"))
+    tag = str(rel.get("tag_name") or rel.get("name") or "").strip()
+    latest = tag.lstrip("v")
+    asset_url = None
+    asset_name = None
+    for a in (rel.get("assets") or []):
+        name = str(a.get("name") or "")
+        if name.lower().endswith(".apk"):
+            asset_url = a.get("browser_download_url")
+            asset_name = name
+            if name == UPDATE_ASSET_NAME:
+                break
+    available = bool(latest) and _version_tuple(latest) > _version_tuple(APP_VERSION) and bool(asset_url)
+    return {
+        "ok": True,
+        "current_version": APP_VERSION,
+        "latest_version": latest,
+        "latest_tag": tag,
+        "update_available": available,
+        "asset_name": asset_name,
+        "download_url": asset_url,
+        "release_url": rel.get("html_url"),
+        "notes": (rel.get("body") or "")[:500],
+        "repo": GITHUB_REPO,
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def download_update_apk(url, dest_name="WAAN-update.apk"):
+    """Download update APK to Downloads (or app tmp). Returns path."""
+    if not url or not str(url).startswith("https://"):
+        raise ValueError("invalid download url")
+    # constrain to GitHub release URLs for safety
+    allowed_prefixes = (
+        f"https://github.com/{GITHUB_REPO}/releases/download/",
+        "https://objects.githubusercontent.com/",
+        "https://github.com/",
+    )
+    if not any(str(url).startswith(p) for p in allowed_prefixes):
+        raise ValueError("download url not allowed")
+    downloads = Path("/storage/emulated/0/Download")
+    dest_dir = downloads if downloads.exists() else (DATA_DIR / "updates")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / dest_name
+    req = urllib.request.Request(str(url), headers={"User-Agent": f"WAAN/{APP_VERSION}"})
+    tmp = dest.with_suffix(".apk.part")
+    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+        while True:
+            chunk = r.read(1024 * 256)
+            if not chunk:
+                break
+            f.write(chunk)
+    tmp.replace(dest)
+    return str(dest)
 HOST = os.environ.get("BOT_APP_HOST", "127.0.0.1")  # localhost-only by default for personal use
 # Set BOT_APP_HOST=0.0.0.0 explicitly only if you intentionally need LAN/cloud access.
 CACHE_SECONDS = 5        # max staleness of a cached status snapshot (fresher chart)
@@ -774,8 +851,10 @@ def _compute_snapshot():
     """Build a fresh snapshot (network + disk I/O). Never hold _lock here."""
     learned_now = bot.load_learned_state()
     bot_st = bot_state()
-    data = {"server_time": int(time.time()), "bot": bot_st,
+    data = {"server_time": int(time.time()), "app_version": APP_VERSION, "bot": bot_st,
             "settings": {
+                "app_version": APP_VERSION,
+                "update_repo": GITHUB_REPO,
                 "target_profit_usd": bot.TARGET_PROFIT,
                 "max_stake_per_window_usd": bot.MAX_STAKE_PER_WINDOW,
                 "a_stake_mode": "dynamic_confidence_edge",
@@ -1018,6 +1097,14 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({"ok": True, "bot": bot_state()})
         if path == "/api/autofix":
             return self._json(bot.compute_autofix_suggestion())
+        if path == "/api/version":
+            return self._json({"ok": True, "version": APP_VERSION, "repo": GITHUB_REPO})
+        if path == "/api/update_check":
+            _mark_client_seen()
+            try:
+                return self._json(check_for_update())
+            except Exception as e:
+                return self._json({"ok": False, "error": str(e), "current_version": APP_VERSION, "repo": GITHUB_REPO}, 200)
         if path in ("/", ""):
             self.path = "/index.html"
         return super().do_GET()
@@ -1060,6 +1147,13 @@ class Handler(SimpleHTTPRequestHandler):
                 out = bot.set_autofix_enabled(False)
             elif path == "/api/autofix/run":
                 out = bot.compute_autofix_suggestion()
+            elif path == "/api/update_download":
+                info = check_for_update()
+                if not info.get("update_available") or not info.get("download_url"):
+                    out = {"ok": False, "error": "no update available", "update": info}
+                else:
+                    apk_path = download_update_apk(info["download_url"])
+                    out = {"ok": True, "apk_path": apk_path, "update": info}
             else:
                 return self._json({"error": "not found"}, 404)
         except Exception as e:
