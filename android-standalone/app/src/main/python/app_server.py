@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
+import urllib.request
+import urllib.error
 
 CODE_DIR = Path(__file__).resolve().parent
 # Android APK: WAAN_APP_DIR points at the writable data dir (.env + logs).
